@@ -372,33 +372,59 @@ tripwire_write() {
   printf '%s' "$out" >> "$f" 2> /dev/null || ghr_log "ERROR cannot write tripwire file $f"
 }
 
-# alert_rows_capped ROWS — the first 10 of ROWS (one runner per line) and, beyond that, a count line;
-# the whole capped at 3000 bytes. WHY: a flood of foreign runners must not produce a message a chat
-# webhook rejects, or a hook that runs past its timeout.
+# alert_rows_capped ROWS — the first 10 of ROWS (one runner per line), each cut to 250 characters,
+# at most 3000 bytes in all, then (beyond 10 rows) a count line that is always kept.
+# WHY: a flood of foreign runners, or one with huge labels, must not produce a message a chat webhook
+# rejects, or a hook that runs past its timeout.
 alert_rows_capped() {
   local n
   n=$(printf '%s\n' "$1" | grep -c .)
-  printf '%s\n' "$1" | grep . | head -10
+  printf '%s\n' "$1" | grep . | head -10 | cut -c1-250 | head -c 3000
   [ "$n" -le 10 ] || printf '(%s runners in total; the first 10 are shown)\n' "$n"
 } 2> /dev/null
 
-# alert_cmd_ok CMD — 0 when CMD is an absolute path to an executable that is owned by root (uid
-# GHR_ALERT_OWNER_UID, default 0) and not group- or other-writable, and so are its directory and the
-# directory of its symlink target. Prints the offending path otherwise.
-# WHY: the hook runs as the heartbeat account on every latch; a hook anyone else can replace would
+# alert_cmd_ok CMD — print the resolved path (realpath) of CMD and return 0 when it is an absolute
+# path to an executable regular file that, like EVERY directory from its own up to /, is owned by
+# root and not group- or other-writable (a root-owned sticky directory such as /tmp may be
+# other-writable: nobody else can replace what lies below it). Prints the offending path and returns
+# 1 otherwise. The caller executes the printed path, never CMD itself, so a symlink cannot be swapped
+# between the check and the run.
+# GHR_ALERT_OWNER_UID adds one more accepted owner, and only when GHR_ALERT_TEST_MODE=1 (bats sets
+# both; test files cannot be owned by root); outside that mode it is ignored with a WARN.
+# WHY: the hook runs as the heartbeat account on every alert; a hook anyone else can replace would
 # run their code there and could swallow the only signal of a latch.
 alert_cmd_ok() {
-  local cmd=$1
-  [[ "$cmd" == /* ]] && [ -f "$cmd" ] && [ -x "$cmd" ] || { printf '%s\n' "$cmd"; return 1; }
+  local cmd=$1 extra=""
+  if [ -n "${GHR_ALERT_OWNER_UID:-}" ]; then
+    if [ "${GHR_ALERT_TEST_MODE:-}" = 1 ]; then
+      extra=$GHR_ALERT_OWNER_UID
+    else
+      ghr_log "WARN GHR_ALERT_OWNER_UID is set without GHR_ALERT_TEST_MODE=1: ignored, ALERT_CMD must be root-owned"
+    fi
+  fi
+  [[ "$cmd" == /* ]] || { printf '%s\n' "$cmd"; return 1; }
   python3 -I -c '
-import os, sys
-p, uid = sys.argv[1], int(sys.argv[2])
-for q in (p, os.path.dirname(p), os.path.dirname(os.path.realpath(p))):
+import os, stat, sys
+p, extra = sys.argv[1], sys.argv[2]
+owners = {0} | ({int(extra)} if extra.isdigit() else set())
+rp = os.path.realpath(p)
+try:
+    st = os.stat(rp)
+except OSError:
+    print(p); sys.exit(1)
+if not stat.S_ISREG(st.st_mode) or not os.access(rp, os.X_OK):
+    print(rp); sys.exit(1)
+q = rp
+while True:
     st = os.stat(q)
-    if st.st_uid != uid or st.st_mode & 0o022:
-        print(q)
-        sys.exit(1)
-' "$cmd" "${GHR_ALERT_OWNER_UID:-0}"
+    sticky_root = stat.S_ISDIR(st.st_mode) and st.st_mode & stat.S_ISVTX and st.st_uid == 0
+    if st.st_uid not in owners or (st.st_mode & 0o022 and not sticky_root):
+        print(q); sys.exit(1)
+    if q == "/":
+        break
+    q = os.path.dirname(q)
+print(rp)
+' "$cmd" "$extra"
 }
 
 # alert_run KIND MSG — run `ALERT_CMD KIND` with MSG on stdin, time-boxed to ALERT_TIMEOUT_SECS
@@ -410,9 +436,10 @@ alert_run() {
   local kind=$1 msg=$2 cmd=${ALERT_CMD:-} tmo pid rc deadline bad
   [ -n "$cmd" ] || return 200
   if ! bad=$(alert_cmd_ok "$cmd"); then
-    ghr_log "ERROR ALERT_CMD refused: $cmd must be an absolute path to an executable, and it and its directory owned by root and not group/other-writable (offending: $bad)"
+    ghr_log "ERROR ALERT_CMD refused: $cmd must be an absolute path to an executable, and it and every directory above it owned by root and not group/other-writable (offending: $bad)"
     return 126
   fi
+  cmd=$bad
   tmo=$(int_or "${ALERT_TIMEOUT_SECS:-10}" 1 30 10)
   # CRITICAL: own process group (set -m), so a timeout kills the hook's children too; an orphan
   # would hold the heartbeat's log pipe open.
@@ -449,9 +476,9 @@ tripwire_alert() {
 }
 
 # tripwire_alert_warning NOW — WARNING for the unconfirmed rows in TRIPWIRE_WARN_ROWS whose runner id
-# is not in $GHR_HB_ROOT/hb/tripwire_warned (last 1000 ids kept). Ids are recorded once the hook
-# succeeded (or when no hook is set, which is logged); a failed hook is retried next heartbeat while
-# the runner is still listed.
+# is not in $GHR_HB_ROOT/hb/tripwire_warned (last 1000 ids kept). Ids are recorded only once the hook
+# succeeded: a failed or unset hook is tried again on the next heartbeat that lists the runner without
+# latching (a consecutive listing latches instead, and the CRITICAL alert replaces the warning).
 tripwire_alert_warning() {
   local now=$1 warned="$GHR_HB_ROOT/hb/tripwire_warned" line id rows="" ids="" msg rc
   while IFS= read -r line; do
@@ -466,7 +493,7 @@ tripwire_alert_warning() {
   alert_run warning "$msg"; rc=$?
   case $rc in
     0) ghr_log "tripwire warning sent via ALERT_CMD" ;;
-    200) ghr_log "ERROR tripwire warning not sent: ALERT_CMD is unset (set ALERT_CMD in the config)" ;;
+    200) ghr_log "ERROR tripwire warning not sent: ALERT_CMD is unset (set ALERT_CMD in the config)"; return 0 ;;
     *) ghr_log "ERROR tripwire warning failed (rc=$rc); retried next heartbeat while the runner is listed"; return 0 ;;
   esac
   { cat "$warned" 2> /dev/null; printf '%s' "$ids"; } | tail -1000 > "$warned.tmp.$$" 2> /dev/null \

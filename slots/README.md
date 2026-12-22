@@ -84,31 +84,41 @@ once by hand as the heartbeat account: `echo test | sudo -u _ghrstate "$ALERT_CM
 
 `ALERT_CMD` in `slots.env` is an absolute path to an executable you provide. The heartbeat runs it
 as `_ghrstate` with one argument, the severity, and a plain-text message on stdin (host name, then at
-most 10 runner rows and a count line), and kills its process group after `ALERT_TIMEOUT_SECS` (10,
+most 10 runner rows of at most 250 characters each, 3000 bytes in all, and a count line), and kills its process group after `ALERT_TIMEOUT_SECS` (10,
 max 30). Exit 0 means delivered.
 
 - `warning`: an unconfirmed foreign runner (gotcha 9), once per runner id (ids kept in
-  `/var/db/ghr/hb/tripwire_warned`); a failed warning is retried while the runner is listed.
+  `/var/db/ghr/hb/tripwire_warned`). An id is recorded only once the hook succeeded, so a failed
+  warning, or one sent while `ALERT_CMD` was unset, is tried again the next time the runner is listed
+  without a latch. If it is listed on the very next heartbeat, the tripwire latches instead and the
+  `critical` alert replaces the warning.
 - `critical`: the tripwire latched. Retried on every heartbeat up to `ALERT_MAX_ATTEMPTS` (10)
   failures, then every `ALERT_RETRY_SECS` (3600) until delivered; meanwhile every heartbeat logs
   `ERROR tripwire LATCHED since <time> (<file>) ...`. Each attempt is appended to the tripwire file as
   `alert=sent|failed|unset <time> [rc=N] at=<epoch>`.
 
-The hook, its directory and its symlink target's directory must be owned by root and not group- or
-other-writable, or it is refused (`ERROR ALERT_CMD refused`, counted as a failure). Empty
+`ALERT_CMD` is resolved once (realpath) and the resolved file is what runs. That file and every
+directory above it up to `/` must be owned by root and not group- or other-writable (a root-owned
+sticky directory such as `/tmp` is allowed), or it is refused (`ERROR ALERT_CMD refused`, counted as
+a failure). Empty
 `ALERT_CMD` = no alert, logged as an ERROR on each warning and latched heartbeat. Runner names and
-labels reach the message limited to printable ASCII. `slots.env` is world-readable, so a webhook URL
+labels reach the message limited to printable ASCII, but they are still chosen by whoever registered
+the runner: a hook that posts to a chat must escape that chat's markup (for Slack-style text `&`,
+`<`, `>`) or wrap the text in a code block, as the sketch below does. `slots.env` is world-readable, so a webhook URL
 or token never goes in it: the hook reads it from its own 0400 file owned by `_ghrstate`. A sketch
 for a chat webhook that takes `{"text": ...}`, keeping the URL off argv:
 
-```bash
+````bash
 #!/bin/bash
 # /usr/local/libexec/ghr-alert (root:wheel 0755); URL in /var/db/_ghrstate/alert-webhook-url (0400 _ghrstate)
 set -euo pipefail
-body=$(python3 -I -c 'import json,sys; print(json.dumps({"text": "ghr " + sys.argv[1] + ": " + sys.stdin.read()[:3000]}))' "$1")
+body=$(python3 -I -c '
+import json, sys
+t = sys.stdin.read()[:3500].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("`", "'\''")
+print(json.dumps({"text": "ghr " + sys.argv[1] + ":\n```\n" + t + "\n```"}))' "$1")
 printf 'url = "%s"\n' "$(cat /var/db/_ghrstate/alert-webhook-url)" \
   | curl -fsS --max-time 8 -K - -H 'Content-Type: application/json' --data-binary "$body" > /dev/null
-```
+````
 
 ## Gotchas
 

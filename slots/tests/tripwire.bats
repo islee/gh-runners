@@ -8,7 +8,8 @@
 #     runner id, and latches when foreign runners are in two consecutive successful listings, whatever
 #     their ids;
 #   - the latch file records the rows; the CRITICAL alert is retried, then backs off; the message is
-#     capped; ALERT_CMD must be root-owned (GHR_ALERT_OWNER_UID stands in for root here).
+#     capped; ALERT_CMD and every directory above it must be root-owned (GHR_ALERT_OWNER_UID, honoured
+#     only with GHR_ALERT_TEST_MODE=1, adds the test user as an accepted owner here).
 # End to end through `bash heartbeat.sh` with the curl shim from helpers.bash. Offline.
 # NOTE: every `[[ ]]` assertion ends in `|| false`: bats on bash 3.2 ignores a failing `[[` that is not
 # the last command of a test.
@@ -29,8 +30,10 @@ setup() {
   slots_setup
   export GHR_STATE_DIR="$W/state" GHR_HB_ROOT="$W/hbroot"
   # the test files are owned by the test user, which stands in for root in alert_cmd_ok
+  # realpath of the test dir: alert_cmd_ok reports and runs resolved paths (/var -> /private/var)
+  W_REAL=$(cd "$W" && pwd -P)
   GHR_ALERT_OWNER_UID=$(id -u)
-  export GHR_ALERT_OWNER_UID
+  export GHR_ALERT_OWNER_UID GHR_ALERT_TEST_MODE=1
   chmod go-w "$W"
   mkdir -p "$GHR_HB_ROOT"
   TW="$GHR_HB_ROOT/tripwire"
@@ -278,12 +281,12 @@ ISO='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z'
   # group-writable hook
   rm -f "$TW"; with_hook; chmod 0775 "$W/alert-hook"
   beat "$INVALID"
-  [[ "$output" == *"ERROR ALERT_CMD refused"*"(offending: $W/alert-hook)"* ]] || false
+  [[ "$output" == *"ERROR ALERT_CMD refused"*"(offending: $W_REAL/alert-hook)"* ]] || false
   [ "$(calls)" = 0 ]
   # other-writable directory
   rm -f "$TW"; chmod 0755 "$W/alert-hook"; chmod 0757 "$W"
   beat "$INVALID"
-  [[ "$output" == *"(offending: $W)"* ]] || false
+  [[ "$output" == *"(offending: $W_REAL)"* ]] || false
   [ "$(calls)" = 0 ]
   # not owned by the required uid
   rm -f "$TW"; chmod 0755 "$W"
@@ -295,6 +298,60 @@ ISO='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z'
   rm -f "$TW"; GHR_ALERT_OWNER_UID=$(id -u)
   beat "$INVALID"
   [ "$(calls critical)" = 1 ]
+}
+
+@test "each alert row is cut to 250 characters (a runner with very long labels), the count line is kept" {
+  with_hook
+  local long many="" i
+  long=$(printf 'l%.0s' $(seq 1 1200))
+  beat "{\"id\":99,\"name\":\"ghr-light-7\",\"status\":\"online\",\"busy\":false,\"labels\":[{\"name\":\"$long\"}]}"
+  [ "$(calls warning)" = 1 ]
+  row=$(grep $'^99\tghr-light-7\t' "$ALERT_LOG")
+  [ "${#row}" -eq 250 ]
+  # 15 such runners at once: 10 rows of at most 250 characters, plus the count line
+  for i in $(seq 1 15); do many="$many${many:+,}{\"id\":$((900 + i)),\"name\":\"x$i\",\"status\":\"online\",\"busy\":false,\"labels\":[{\"name\":\"$long\"}]}"; done
+  beat "$many"
+  body=$(sed -n '/^CALL critical/,/^END/p' "$ALERT_LOG" | grep '^row')
+  [ "$(printf '%s\n' "$body" | grep -c .)" -eq 10 ]
+  [ "$(printf '%s\n' "$body" | awk '{ if (length($0) > m) m = length($0) } END { print m }')" -eq 250 ]
+  # 16: the 15 plus the fleet-shaped runner of the previous listing, recorded with the latch
+  grep -q '^(16 runners in total; the first 10 are shown)$' "$ALERT_LOG"
+}
+
+@test "ALERT_CMD: every ancestor directory is checked, and the RESOLVED path is what runs" {
+  mkdir -p "$W/a/b" "$W/links"
+  printf '#!/bin/bash\necho "RAN $0 $1" >> %q\ncat > /dev/null\n' "$ALERT_LOG" > "$W/a/b/hook"
+  chmod 0755 "$W/a/b/hook"
+  ln -s "$W/a/b/hook" "$W/links/hook"
+  printf 'ALERT_CMD=%s\n' "$W/links/hook" >> "$W/slots.env"
+  beat "$INVALID"
+  grep -qx "RAN $W_REAL/a/b/hook critical" "$ALERT_LOG"
+  # a writable grandparent of the target is refused
+  rm -f "$TW" "$ALERT_LOG"; chmod 0757 "$W/a"
+  beat "$INVALID"
+  [[ "$output" == *"ERROR ALERT_CMD refused"*"(offending: $W_REAL/a)"* ]] || false
+  [ ! -e "$ALERT_LOG" ]
+  chmod 0755 "$W/a"
+}
+
+@test "GHR_ALERT_OWNER_UID without GHR_ALERT_TEST_MODE=1 is ignored with a WARN (the hook must then be root-owned)" {
+  with_hook
+  unset GHR_ALERT_TEST_MODE
+  beat "$INVALID"
+  [[ "$output" == *"WARN GHR_ALERT_OWNER_UID is set without GHR_ALERT_TEST_MODE=1: ignored"* ]] || false
+  [[ "$output" == *"ERROR ALERT_CMD refused"* ]] || false
+  [ "$(calls)" = 0 ]
+}
+
+@test "a warning while ALERT_CMD is unset is not recorded as sent: a hook configured later still warns" {
+  beat "$ABOVE"
+  [[ "$output" == *"ERROR tripwire warning not sent: ALERT_CMD is unset"* ]] || false
+  refute grep -qx 99 "$GHR_HB_ROOT/hb/tripwire_warned"
+  beat ""
+  with_hook
+  beat "$ABOVE"
+  [ "$(calls warning)" = 1 ]
+  grep -qx 99 "$GHR_HB_ROOT/hb/tripwire_warned"
 }
 
 @test "names and labels outside printable ASCII become '?' before they reach the tripwire or the hook" {
