@@ -278,7 +278,14 @@ tripwire_names() { tripwire_rows "$@" | cut -f2; }
 
 # ── tripwire latch and alerts ─────────────────────────────────────────────────
 
-iso_utc() { date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ; }
+# iso_utc EPOCH — the epoch as an ISO-8601 UTC timestamp, with BSD date (macOS, where the heartbeat
+# runs) or GNU date (Linux CI). WHY detect, not try both: GNU `date -r X` reads the mtime of a FILE
+# named X, and BSD `date -d` is a different option, so neither spelling is safe on the other system.
+if date --version > /dev/null 2>&1; then
+  iso_utc() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
+else
+  iso_utc() { date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ; }
+fi
 
 # tsv_field LINE N — field N of a tab-separated LINE, empty fields kept.
 # WHY not `IFS=$'\t' read`: tab is IFS whitespace, so read collapses an empty field (a runner with no
