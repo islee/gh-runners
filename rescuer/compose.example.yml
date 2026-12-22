@@ -1,4 +1,6 @@
-# Example stack for an always-on host that is NOT the runner pool. Copy next to rescuer.env and the
+# Example stack for an always-on host that is NOT the runner pool. The rescuer service is useful only
+# when consumers route through SELF_HOSTED_STATE (see README.md); with pinned labels run just `usage`.
+# Copy next to rescuer.env and the
 # App key (rescuer-app.pem, mode 0400, owned by the uid in `user:`), then: docker compose up -d --build
 services:
   rescuer:

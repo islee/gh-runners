@@ -1,36 +1,39 @@
 # gh-runners
 
-A self-hosted **GitHub Actions runner pool on one Apple Silicon Mac**, with automatic fallback to
-GitHub-hosted runners. Every runner is a single-use **JIT** runner (one job, then gone), every job
-runs in a fresh container or VM, and the host is **outbound-only** (no inbound ports). Everything
-uses the first-party `actions/runner`. All org-specific values live in config files; nothing here is
-tied to one organization.
+A self-hosted **GitHub Actions runner pool on one Apple Silicon Mac**. Every runner is a single-use
+**JIT** runner (one job, then gone), every job runs in a fresh container or VM, and the host is
+**outbound-only** (no inbound ports). Everything uses the first-party `actions/runner`. All
+org-specific values live in config files; nothing here is tied to one organization.
 
 ## How it fits together
 
 ```
- consumer repo workflow                       Mac (slots/)                          off-pool host (rescuer/)
- ┌────────────────────────┐   repo variable   ┌──────────────────────────────┐     ┌──────────────────────────┐
- │ pick job: reads         │◄─────────────────│ heartbeat: SELF_HOSTED_STATE │     │ every 5 min: jobs queued │
- │ SELF_HOSTED_STATE       │                  │   ok@<ts>[/sat=…] | down@…   │     │ > 15 min on a pool label │
- │ fresh ok -> pool label  │                  │ slot loops: mint JIT, run    │     │ -> cancel + re-run, so   │
- │ else    -> ubuntu-latest│ ───jobs────────► │   1 job per container / VM   │     │ the pick job re-routes   │
- └────────────────────────┘                  └──────────────────────────────┘     └──────────────────────────┘
+ consumer repo workflow                       Mac (slots/)
+ ┌─────────────────────────┐                  ┌──────────────────────────────────────┐
+ │ runs-on: ghr-light      │ ───jobs────────► │ slot loops: mint JIT, run            │
+ │   (pinned pool label)   │                  │   1 job per container / VM           │
+ │                         │   repo variable  │ heartbeat (every 60 s):              │
+ │ (optional router reads  │◄─────────────────│   SELF_HOSTED_STATE ok@<ts> | down@… │
+ │  SELF_HOSTED_STATE)     │                  │   tripwire latch -> ALERT_CMD hook   │
+ └─────────────────────────┘                  └──────────────────────────────────────┘
 ```
 
-1. **Routing** happens in the consumer repo. A small `pick` job reads the repo variable
-   `SELF_HOSTED_STATE` and returns the pool label (for example `ghr-light`) only if the value is a
-   fresh `ok` and that class isn't saturated; otherwise it returns `ubuntu-latest`. A dead pool
-   stops refreshing the variable, so jobs fall back to hosted runners within minutes without any
-   other moving part.
+1. **Jobs** reach the pool by label: a consumer workflow pins `runs-on:` to a pool label (for
+   example `ghr-light`). A pinned job has no fallback: while the pool is down it stays queued until
+   the pool is back. (A consumer may instead route with a small job of its own that reads the
+   `SELF_HOSTED_STATE` repo variable and picks a hosted runner unless the value is a fresh `ok`;
+   this repo ships no such router.)
 2. **The pool** ([`slots/`](slots/)) runs one launchd loop per slot. Each loop mints a JIT runner
    config through a GitHub App and starts one job, either in a container inside a long-lived Lima VM
    (`light` class), in a per-job Lima VM cloned from a golden image (`supabase` class), or in a
    per-job Tart macOS VM (`ios` class, dormant until an iOS job is queued; the supabase slots make
-   room for it). A heartbeat daemon publishes the pool's state to every consumer repo.
-3. **The rescuer** ([`rescuer/`](rescuer/)) runs on a different always-on host. It catches the one
-   case routing can't: the pool dies *after* a job was routed to it. It cancels and re-runs such
-   runs so the `pick` job sends them to hosted runners.
+   room for it). A heartbeat daemon publishes the pool's state to every consumer repo, runs the
+   foreign-runner tripwire and reports it through the operator's alert hook (`ALERT_CMD`): a
+   warning for an unconfirmed foreign runner, a critical alert when the tripwire latches.
+3. **The rescuer** ([`rescuer/`](rescuer/)) is optional and only useful together with a router: on
+   another always-on host it cancels and re-runs runs stranded on a pool label so the router sends
+   them to hosted runners. With pinned labels it has nothing to re-route. The same directory holds
+   the usage ledger (`usage.py`), which is independent of routing.
 
 ## Layout
 
@@ -38,7 +41,7 @@ tied to one organization.
 gh-runners/
 ├── slots/        # macOS host: JIT slot loops, Lima pool, heartbeat, installer; Proxmox slot (+ tests/, bats)
 ├── images/       # runner images: light (container, hosted-parity tool cache), supabase (Lima / Proxmox golden VM), ios (Tart macOS golden VM)
-├── rescuer/      # off-pool container: cancels + re-runs jobs stranded on pool labels, plus the usage ledger (+ tests/, pytest)
+├── rescuer/      # off-pool container: optional re-routing of stranded runs (needs a router), plus the usage ledger (+ tests/, pytest)
 ├── requirements-dev.txt   # gate deps (pytest, ruff)
 ├── .pre-commit-config.yaml  .hadolint.yaml  .github/   # gate = CI (same hooks)
 └── README.md  LICENSE  .gitignore
@@ -64,7 +67,7 @@ Three GitHub Apps, each with one narrow job, so no host holds a broad credential
 |---|---|---|---|
 | runner | org self-hosted runners: write | pool host, controller account | minting JIT runner configs, removing stale runners |
 | state | Actions variables: write; org self-hosted runners: read; (optional) Actions: read | pool host, heartbeat account | writing `SELF_HOSTED_STATE`, the foreign-runner tripwire, the ios demand probe |
-| rescuer | Actions: write | off-pool host (+ optional hosted backstop secret) | cancelling and re-running stranded runs |
+| rescuer (optional) | Actions: write | off-pool host | cancelling and re-running stranded runs (only with a router); the usage ledger reads with it |
 
 The two keys on the pool host belong to separate role accounts. Jobs run as a third account, inside
 a VM, with LAN egress blocked by pf.
@@ -73,8 +76,18 @@ a VM, with LAN egress blocked by pf.
 
 1. **Single-use runners.** A JIT runner takes exactly one job; its container or VM is destroyed
    afterwards. Labels and runner group are fixed at mint time and checked against an allow-list.
-2. **Fail towards hosted.** Any doubt (stale heartbeat, stuck slot, a foreign or out-of-range runner
-   in the org) publishes `down`, and routing sends jobs to GitHub-hosted runners.
+2. **Distrust on doubt, and say so.** Any doubt (stale slot, stuck slot, a foreign or out-of-range
+   runner in the org) publishes `down`; a router, where one is used, then sends jobs to hosted
+   runners. Pinned jobs do not act on `down`, so a foreign runner is also *alerted*, in two tiers.
+   A fleet-shaped runner (a pool name and slot number, but wrong labels or a slot above the count,
+   which can be the pool's own runner mid-change) sends a WARNING once per runner id and latches the
+   tripwire file when foreign runners are listed on two consecutive heartbeats, whatever their ids;
+   anything else (a non-pool name, slot 0) latches at once. A latch publishes `down` and sends a
+   CRITICAL alert, retried until delivered; the file records each runner's id, status, labels and
+   times, and the pool stays `down` until an operator deletes it. So no timing trick suppresses a
+   signal, and a false positive costs one warning. Not covered on the host: a dead
+   host or heartbeat (it cannot report itself; watch the variable's timestamp from elsewhere) and a
+   job queued behind a healthy-looking pool (see `slots/README.md`, gotcha 7).
 3. **No secrets on argv.** JIT configs and tokens move through stdin and 0600 files only.
 4. **Outbound-only.** Runners poll GitHub; nothing listens on the host.
 5. **Don't route untrusted code here.** Fork PRs and other untrusted triggers belong on hosted runners.

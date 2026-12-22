@@ -65,6 +65,11 @@ ghr_load_config() {
   : "${IOS_STUCK_SECS:=600}"
   : "${IOS_LAN_PROBES:=}"
   : "${PVE_SLOTS:=}"
+  # Alert hook (heartbeat.sh tripwire_alert): empty = no alert, logged as an ERROR on every latch.
+  : "${ALERT_CMD:=}"
+  : "${ALERT_TIMEOUT_SECS:=10}"
+  : "${ALERT_MAX_ATTEMPTS:=10}"
+  : "${ALERT_RETRY_SECS:=3600}"
   : "${ORG:=}"
   [[ "$ORG" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || { ghr_log "ERROR ORG missing/invalid in config"; return 1; }
   [[ "$RUNNER_GROUP_ID" =~ ^[0-9]+$ ]] || { ghr_log "ERROR RUNNER_GROUP_ID must be numeric"; return 1; }
@@ -92,16 +97,14 @@ print(v)
 # gh_runners_tsv_from_json — runners list JSON on stdin -> TSV lines `id name status busy labels`.
 # labels = the CUSTOM labels only (read-only system labels such as self-hosted/OS/arch are not
 # controlled by whoever registers the runner), lowercased, sorted, comma-joined.
-# WHY sanitize: a runner name containing a tab/newline must not forge extra columns/rows; it
-# then simply fails the name regex and trips the tripwire.
+# WHY sanitize: a runner name containing a tab/newline must not forge extra columns/rows, and the
+# names and labels reach logs and the alert hook's message: every character outside printable ASCII
+# becomes '?', so such a name simply fails the name regex and trips the tripwire.
 gh_runners_tsv_from_json() {
   python3 -I -c '
 import sys, json
 def clean(v):
-    v = str(v)
-    for ch in ("\t", "\n", "\r"):
-        v = v.replace(ch, "?")
-    return v
+    return "".join(c if " " <= c <= "~" else "?" for c in str(v))
 d = json.load(sys.stdin)
 for r in d.get("runners", []):
     # ALL labels, whatever their type: GitHub reports the labels of a JIT runner as

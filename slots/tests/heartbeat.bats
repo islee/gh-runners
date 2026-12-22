@@ -201,7 +201,7 @@ compute() { compute_state "$W/state" "${1:-$NOW}" "$RUNNERS" "$HB"; }
   run bash "$SLOTS_DIR/heartbeat.sh"
   [ "$status" -eq 0 ]
   [[ "$output" == *"TRIPWIRE"*"intruder"* ]]
-  # the foreign runner latches the tripwire in this very run, so the published state is down
+  # a non-fleet name latches in this very run (no grace; tests/tripwire.bats), so the state is down
   grep -Eq 'BODY \{"name":"SELF_HOSTED_STATE","value":"down@[0-9]+"\}' "$CURL_LOG"
   [ "$(grep -c 'CALL PATCH' "$CURL_LOG")" -eq 2 ]
   grep -q intruder "$GHR_HB_ROOT/tripwire"
