@@ -331,7 +331,56 @@ ISO='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z'
   beat "$INVALID"
   [[ "$output" == *"ERROR ALERT_CMD refused"*"(offending: $W_REAL/a)"* ]] || false
   [ ! -e "$ALERT_LOG" ]
+  # reached through a symlinked DIRECTORY, the writable grandparent is not on the configured path:
+  # only the check of the resolved path's ancestors sees it
+  rm -f "$TW"; ln -s "$W/a/b" "$W/links/dir"
+  printf 'ALERT_CMD=%s\n' "$W/links/dir/hook" >> "$W/slots.env"
+  beat "$INVALID"
+  [[ "$output" == *"ERROR ALERT_CMD refused"*"(offending: $W_REAL/a)"* ]] || false
+  [ ! -e "$ALERT_LOG" ]
   chmod 0755 "$W/a"
+}
+
+@test "ALERT_CMD: a symlink in a writable directory is refused even when its target is trusted" {
+  mkdir -p "$W/a/b" "$W/wdir"
+  printf '#!/bin/bash\necho "RAN $0 $1" >> %q\ncat > /dev/null\n' "$ALERT_LOG" > "$W/a/b/hook"
+  chmod 0755 "$W/a/b/hook"
+  chmod 0757 "$W/wdir"
+  ln -s "$W/a/b/hook" "$W/wdir/hook"
+  printf 'ALERT_CMD=%s\n' "$W/wdir/hook" >> "$W/slots.env"
+  beat "$INVALID"
+  [[ "$output" == *"ERROR ALERT_CMD refused"*"(offending: $W_REAL/wdir)"* ]] || false
+  [ ! -e "$ALERT_LOG" ]
+  # an intermediate hop in a writable directory is refused too
+  rm -f "$TW"; mkdir -p "$W/safe"
+  ln -s "$W/wdir/hook" "$W/safe/hook"
+  printf 'ALERT_CMD=%s\n' "$W/safe/hook" >> "$W/slots.env"
+  beat "$INVALID"
+  [[ "$output" == *"(offending: $W_REAL/wdir)"* ]] || false
+  [ ! -e "$ALERT_LOG" ]
+  # positive control: the same target linked from a trusted directory runs
+  rm -f "$TW"; ln -s "$W/a/b/hook" "$W/safe/hook2"
+  printf 'ALERT_CMD=%s\n' "$W/safe/hook2" >> "$W/slots.env"
+  beat "$INVALID"
+  grep -qx "RAN $W_REAL/a/b/hook critical" "$ALERT_LOG"
+  # a link in a writable directory to a trusted root-owned executable (/bin/sh) is refused
+  rm -f "$TW" "$ALERT_LOG"; ln -s /bin/sh "$W/wdir/sh"
+  printf 'ALERT_CMD=%s\n' "$W/wdir/sh" >> "$W/slots.env"
+  beat "$INVALID"
+  [[ "$output" == *"ERROR ALERT_CMD refused"*"(offending: $W_REAL/wdir)"* ]] || false
+  grep -q '^alert=failed .* rc=126 ' "$TW"
+  # a symlinked DIRECTORY component inside a writable directory is refused
+  rm -f "$TW"; ln -s "$W/a/b" "$W/wdir/dir"
+  printf 'ALERT_CMD=%s\n' "$W/wdir/dir/hook" >> "$W/slots.env"
+  beat "$INVALID"
+  [[ "$output" == *"(offending: $W_REAL/wdir)"* ]] || false
+  # ... also when reached through a trusted directory link: safe/dir2 -> wdir/dir -> a/b
+  rm -f "$TW"; ln -s "$W/wdir/dir" "$W/safe/dir2"
+  printf 'ALERT_CMD=%s\n' "$W/safe/dir2/hook" >> "$W/slots.env"
+  beat "$INVALID"
+  [[ "$output" == *"(offending: $W_REAL/wdir)"* ]] || false
+  [ ! -e "$ALERT_LOG" ]
+  chmod 0755 "$W/wdir"
 }
 
 @test "GHR_ALERT_OWNER_UID without GHR_ALERT_TEST_MODE=1 is ignored with a WARN (the hook must then be root-owned)" {

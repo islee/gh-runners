@@ -97,9 +97,11 @@ max 30). Exit 0 means delivered.
   `ERROR tripwire LATCHED since <time> (<file>) ...`. Each attempt is appended to the tripwire file as
   `alert=sent|failed|unset <time> [rc=N] at=<epoch>`.
 
-`ALERT_CMD` is resolved once (realpath) and the resolved file is what runs. That file and every
-directory above it up to `/` must be owned by root and not group- or other-writable (a root-owned
-sticky directory such as `/tmp` is allowed), or it is refused (`ERROR ALERT_CMD refused`, counted as
+`ALERT_CMD` is resolved one component at a time from `/`, and the resolved file is what runs. Every
+real directory on the way and the file itself must be owned by root and not group- or other-writable
+(a root-owned sticky directory such as `/tmp` is allowed); a symlink, of the file or of a directory,
+is followed only after the directory holding it has passed, so a link in a writable directory (which
+another user could repoint, e.g. to `/bin/sh`) is refused (`ERROR ALERT_CMD refused`, counted as
 a failure). Empty
 `ALERT_CMD` = no alert, logged as an ERROR on each warning and latched heartbeat. Runner names and
 labels reach the message limited to printable ASCII, but they are still chosen by whoever registered
