@@ -78,17 +78,26 @@ bash slots/tests/run-bats.sh                         # or: pre-commit run --all-
 
 Operator clears a tripwire by deleting `/var/db/ghr/tripwire` after removing the foreign runner
 (read the file first: it records which runner and when). Before relying on the alert, fire the hook
-once by hand as the heartbeat account: `echo test | sudo -u _ghrstate "$ALERT_CMD" tripwire`.
+once by hand as the heartbeat account: `echo test | sudo -u _ghrstate "$ALERT_CMD" warning`.
 
 ### Alert hook (`ALERT_CMD`)
 
 `ALERT_CMD` in `slots.env` is an absolute path to an executable you provide. The heartbeat runs it
-as `_ghrstate` with one argument (the event kind, `tripwire`) and a plain-text message on stdin (host
-name, then the tripwire file), and kills its process group after `ALERT_TIMEOUT_SECS` (10). Exit 0
-means delivered. A non-zero exit, a timeout or a bad path is retried on every heartbeat, up to
-`ALERT_MAX_ATTEMPTS` (10) failures; each attempt is appended to the tripwire file as
-`alert=sent|failed|unset <time>`. Empty `ALERT_CMD` = no alert, and every latched heartbeat logs
-`ERROR tripwire latched but ALERT_CMD is unset`. `slots.env` is world-readable, so a webhook URL
+as `_ghrstate` with one argument, the severity, and a plain-text message on stdin (host name, then at
+most 10 runner rows and a count line), and kills its process group after `ALERT_TIMEOUT_SECS` (10,
+max 30). Exit 0 means delivered.
+
+- `warning`: an unconfirmed foreign runner (gotcha 9), once per runner id (ids kept in
+  `/var/db/ghr/hb/tripwire_warned`); a failed warning is retried while the runner is listed.
+- `critical`: the tripwire latched. Retried on every heartbeat up to `ALERT_MAX_ATTEMPTS` (10)
+  failures, then every `ALERT_RETRY_SECS` (3600) until delivered; meanwhile every heartbeat logs
+  `ERROR tripwire LATCHED since <time> (<file>) ...`. Each attempt is appended to the tripwire file as
+  `alert=sent|failed|unset <time> [rc=N] at=<epoch>`.
+
+The hook, its directory and its symlink target's directory must be owned by root and not group- or
+other-writable, or it is refused (`ERROR ALERT_CMD refused`, counted as a failure). Empty
+`ALERT_CMD` = no alert, logged as an ERROR on each warning and latched heartbeat. Runner names and
+labels reach the message limited to printable ASCII. `slots.env` is world-readable, so a webhook URL
 or token never goes in it: the hook reads it from its own 0400 file owned by `_ghrstate`. A sketch
 for a chat webhook that takes `{"text": ...}`, keeping the URL off argv:
 
@@ -130,20 +139,21 @@ printf 'url = "%s"\n' "$(cat /var/db/_ghrstate/alert-webhook-url)" \
    timestamp more than 5 s in the future also read as `down`.
 8. `sudo` may leave the caller's `HOME`; `launch` re-derives `ghr`'s home before touching Lima.
 9. Tripwire: a foreign runner name, a slot number beyond the configured count, or custom labels
-   differing from the class label flags a runner. A name that is not a fleet name (or slot 0) or
-   wrong labels latch `/var/db/ghr/tripwire` on the first listing. A valid fleet name with the right
-   labels above the configured count gets one listing of grace: it latches when foreign runners are
-   in two consecutive successful listings, WHATEVER their ids (a runner re-registering under a new
-   id every minute still latches). The previous listing's foreign rows live in
+   differing from the class label flags a runner, in two tiers. Not fleet-shaped (a name that is not
+   `ghr-<class>-<n>`, slot 0, more than 6 digits): latches `/var/db/ghr/tripwire` on the first
+   listing. Fleet-shaped (wrong labels or a slot above the count, which can be the pool's own runner
+   mid-change): a `warning` alert once per runner id, and a latch when foreign runners are in two
+   consecutive successful listings, WHATEVER their ids (a runner re-registering under a new id every
+   minute still latches; one listed only on alternate heartbeats never latches but warns for every
+   new id). A latch publishes `down` and sends the `critical` alert. The previous listing's foreign rows live in
    `/var/db/ghr/hb/tripwire_seen`: a clean listing clears them; a failed listing (any page error)
    neither clears nor confirms, so an outage between two sightings only delays the latch. The file
    holds `latched_at=`, one `row` line per runner of both listings (id, name, status, busy, labels,
-   `kind=immediate|grace`, `first_seen=`, `recorded=`) and the `alert=` lines; it is only appended
-   to, never rewritten. While it exists the published state is `down` and the alert hook runs until
-   delivered; once the hook gives up (`ALERT_MAX_ATTEMPTS`), every heartbeat logs `ERROR tripwire
-   LATCHED since <time> (<file>)`. Delete the file after fixing the org. WHY the grace: one sighting
-   once latched on the pool's own runner, and the latch then went unnoticed for weeks. Residual: a
-   grace-shaped runner present only on alternate listings never latches. Exception for scale-down: a slot
+   `kind=immediate|fleet`, `first_seen=`, `recorded=`) and the `alert=` lines; it is only appended
+   to, never rewritten. While it exists the published state is `down` and the critical alert is
+   retried until delivered (see Alert hook). Delete the file after fixing the org. WHY the two tiers:
+   one sighting once latched on the pool's own runner and the latch then went unnoticed for weeks;
+   now a false positive costs one warning, and no timing trick suppresses a signal. Exception for scale-down: a slot
    above the count is *retiring*, not foreign, while its own loop keeps its state file fresh
    (`RETIRE_SECS`, 180 s), so lowering `LIGHT_SLOTS`/`SUPABASE_SLOTS` doesn't trip on runners it is
    still releasing.

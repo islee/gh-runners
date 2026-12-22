@@ -28,8 +28,8 @@ org-specific values live in config files; nothing here is tied to one organizati
    (`light` class), in a per-job Lima VM cloned from a golden image (`supabase` class), or in a
    per-job Tart macOS VM (`ios` class, dormant until an iOS job is queued; the supabase slots make
    room for it). A heartbeat daemon publishes the pool's state to every consumer repo, runs the
-   foreign-runner tripwire and, when the tripwire latches, runs the operator's alert hook
-   (`ALERT_CMD`).
+   foreign-runner tripwire and reports it through the operator's alert hook (`ALERT_CMD`): a
+   warning for an unconfirmed foreign runner, a critical alert when the tripwire latches.
 3. **The rescuer** ([`rescuer/`](rescuer/)) is optional and only useful together with a router: on
    another always-on host it cancels and re-runs runs stranded on a pool label so the router sends
    them to hosted runners. With pinned labels it has nothing to re-route. The same directory holds
@@ -78,11 +78,14 @@ a VM, with LAN egress blocked by pf.
    afterwards. Labels and runner group are fixed at mint time and checked against an allow-list.
 2. **Distrust on doubt, and say so.** Any doubt (stale slot, stuck slot, a foreign or out-of-range
    runner in the org) publishes `down`; a router, where one is used, then sends jobs to hosted
-   runners. Pinned jobs do not act on `down`, so a foreign runner is also *alerted*: a non-fleet
-   name or wrong labels latch the tripwire file at once; a fleet-shaped runner above the slot count
-   (which can be the pool's own runner mid-change) latches when foreign runners are listed on two
-   consecutive heartbeats, whatever their ids. The file records each runner's id, status, labels and
-   times, and the operator's `ALERT_CMD` runs once per latch, retrying while it fails. The pool stays `down` until an operator deletes the file. Not covered on the host: a dead
+   runners. Pinned jobs do not act on `down`, so a foreign runner is also *alerted*, in two tiers.
+   A fleet-shaped runner (a pool name and slot number, but wrong labels or a slot above the count,
+   which can be the pool's own runner mid-change) sends a WARNING once per runner id and latches the
+   tripwire file when foreign runners are listed on two consecutive heartbeats, whatever their ids;
+   anything else (a non-pool name, slot 0) latches at once. A latch publishes `down` and sends a
+   CRITICAL alert, retried until delivered; the file records each runner's id, status, labels and
+   times, and the pool stays `down` until an operator deletes it. So no timing trick suppresses a
+   signal, and a false positive costs one warning. Not covered on the host: a dead
    host or heartbeat (it cannot report itself; watch the variable's timestamp from elsewhere) and a
    job queued behind a healthy-looking pool (see `slots/README.md`, gotcha 7).
 3. **No secrets on argv.** JIT configs and tokens move through stdin and 0600 files only.
