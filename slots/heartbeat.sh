@@ -1,5 +1,5 @@
 #!/bin/bash
-# heartbeat.sh — publish the fleet's health as a repo variable and run the foreign-runner tripwire.
+# heartbeat.sh — publish the fleet's health as a repo variable, run the foreign-runner tripwire and alert on it.
 #
 # Context: LaunchDaemon dev.ghr.heartbeat, user _ghrstate, every 60 s. Reads the slot state files
 # written by slot-loop.sh (read-only), asks GitHub which runners exist, computes one of
@@ -8,14 +8,14 @@
 #   ok@<epoch>/sat=<c1>,<c2>
 #             as ok, but the listed classes (ios|light|supabase, sorted) are SATURATED: every configured
 #             slot of that class has been busy for >= SATURATED_SECS, so a job for it would queue.
-#             Callers route jobs for a listed class to hosted runners and keep using other classes.
+#             A router that reads the variable may send jobs for a listed class elsewhere.
 #   saturated every configured class saturated (kept plain for back-compat consumers)
 # and writes the value to the repo variable SELF_HOSTED_STATE of each CONSUMER_REPOS repo (PATCH,
-# then POST on 404): "<down|ok|saturated>@<epoch>" or "ok@<epoch>/sat=<classes>". pick-runner in
-# the org's .github repo reads it and falls back to hosted runners when it is not a fresh `ok`
-# (or when the requested label's class is listed in sat=).
+# then POST on 404): "<down|ok|saturated>@<epoch>" or "ok@<epoch>/sat=<classes>". This repo ships no
+# consumer of it: an optional routing step in the consumer repos may read it (fresh `ok` -> pool label,
+# otherwise a hosted runner). Jobs pinned to a pool label ignore it and simply queue while the pool is down.
 # WHY per class: with both supabase slots busy and light slots idle, a fleet-wide "all busy" rule
-# never fired and supabase jobs queued on the mini instead of spilling to hosted runners.
+# never fired and a router kept sending supabase jobs to the pool, where they queued.
 #
 # WHY repo-level variables: org variables don't reach private repos on GitHub Free.
 # WHY "stuck" uses GitHub runner status, not the job queue: the published state must not depend on
@@ -30,13 +30,16 @@
 # The ios slot loop (slot-loop.sh) wakes on that file; it never feeds the published state. Needs the
 # State App's repo permission "Actions: read". An API failure leaves the file untouched (it ages
 # out after DEMAND_FRESH_SECS in the slot loop) and is only logged.
-# Tripwire: any org runner with a foreign name, a slot number beyond the configured count, or
-# labels differing from the class label is logged as TRIPWIRE and latched into
-# $GHR_HB_ROOT/tripwire; while latched the published state is `down` (operator deletes the file).
-# NOTE: `ok` does not look at the job queue (only the ios demand probe does); the org-side rescuer
-# covers jobs stranded on a dead pool.
+# Tripwire: an org runner with a foreign name, a slot number beyond the configured count, or labels
+# differing from the class label is a SIGHTING (logged as TRIPWIRE). The same runner id sighted on two
+# consecutive successful runner listings latches $GHR_HB_ROOT/tripwire (its rows and sighting times
+# are recorded there); while latched the published state is `down` (operator deletes the file), and
+# the operator's ALERT_CMD is run (see tripwire_alert): with jobs pinned to pool labels nothing acts
+# on `down`, so that alert is the only signal of a latch.
+# NOTE: `ok` does not look at the job queue (only the ios demand probe does), and nothing here alerts
+# on a job queued behind a healthy-looking pool or on a dead host/heartbeat (see slots/README.md).
 # Saturation inputs: a supabase slot in `yielded` (giving its memory to the ios VM) counts as busy,
-# and so does an ios slot in `waiting-capacity`, so jobs spill to hosted runners meanwhile.
+# and so does an ios slot in `waiting-capacity`.
 # Remote slots (REMOTE_SLOTS="supabase-5"): slots served by ANOTHER host (the optional Proxmox node,
 # slots/launch-pve.sh) have no state file here. They are best-effort extra capacity: the tripwire
 # accepts their runner names, saturation counts each as one more slot of its class (busy when its
@@ -226,7 +229,8 @@ retiring() {
   [ -n "$ts" ] && [ "$(($3 - ts))" -le "$RETIRE_SECS" ] && [ "$((ts - $3))" -le "$FUTURE_SECS" ]
 }
 
-# tripwire_names [NOW] < tsv — print names of runners that do not belong to this fleet:
+# tripwire_rows [NOW] < tsv — print the runner rows (`id name status busy labels`, tab separated, as
+# read) of runners that do not belong to this fleet:
 #   - name not matching ghr-(light|supabase|ios)-<n>
 #   - <n> outside 1..<configured slot count> for its class (LIGHT_SLOTS / SUPABASE_SLOTS /
 #     IOS_SLOTS, ios capped at 1), unless
@@ -234,11 +238,12 @@ retiring() {
 #     (see retiring)
 #   - custom labels different from the configured label set for its class
 # WHY: a foreign or copied runner in the org can steal jobs meant for the pool.
-tripwire_names() {
-  local now=${1:-$(date -u +%s)} id name status busy labels class num count want
+tripwire_rows() {
+  local now=${1:-$(date -u +%s)} id name status busy labels class num count want row
   while IFS=$'\t' read -r id name status busy labels; do
     [ -n "$id$name" ] || continue
-    ghr_valid_runner_name "$name" || { printf '%s\n' "$name"; continue; }
+    row=$(printf '%s\t%s\t%s\t%s\t%s' "$id" "$name" "$status" "$busy" "$labels")
+    ghr_valid_runner_name "$name" || { printf '%s\n' "$row"; continue; }
     class=${name#ghr-}; class=${class%%-*}
     num=${name##*-}
     case $class in
@@ -249,19 +254,140 @@ tripwire_names() {
     esac
     # >6 digits cannot be a real slot number (and would overflow shell arithmetic)
     if [ "${#num}" -gt 6 ] || [ "$((10#$num))" -lt 1 ]; then
-      printf '%s\n' "$name"; continue
+      printf '%s\n' "$row"; continue
     fi
     want=$(expected_labels "$class")
-    [ "$labels" = "$want" ] || { printf '%s\n' "$name"; continue; }
+    [ "$labels" = "$want" ] || { printf '%s\n' "$row"; continue; }
     if [ "$((10#$num))" -gt "$count" ]; then
       # beyond the local count: accepted only as a listed REMOTE_SLOTS entry (another host's slot)
       # or as one of this host's own slots still retiring after a scale-down
       case " $(remote_nums "$class" "$count" quiet | tr '\n' ' ')" in
         *" $((10#$num)) "*) continue ;;
       esac
-      retiring "$class" "$((10#$num))" "$now" || printf '%s\n' "$name"
+      retiring "$class" "$((10#$num))" "$now" || printf '%s\n' "$row"
     fi
   done
+}
+
+# tripwire_names [NOW] < tsv — the names of the rows tripwire_rows prints, one per line.
+tripwire_names() { tripwire_rows "$@" | cut -f2; }
+
+# ── tripwire latch and alert ──────────────────────────────────────────────────
+
+iso_utc() { date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ; }
+
+# tripwire_observe NOW < tsv — feed one successful runner listing to the tripwire. A foreign row is a
+# SIGHTING; it latches only when the same runner id was also sighted by the previous successful
+# listing (two consecutive heartbeats). Sightings live in $GHR_HB_ROOT/hb/tripwire_seen
+# (`id name status busy labels first_seen_epoch`), rewritten on every call, so a listing without the
+# runner forgets it. A failed listing never reaches here and so neither confirms nor forgets.
+# Latching creates $GHR_HB_ROOT/tripwire (format: tripwire_write); while it exists, rows confirmed
+# later are appended and nothing is ever rewritten, so the first evidence survives.
+# WHY two sightings: a single sighting latched on the pool's own runner (false positive) and the
+# latch then sat unnoticed for weeks; a real foreign runner stays registered for minutes or more.
+tripwire_observe() {
+  local now=$1 hb="$GHR_HB_ROOT/hb" seen new bad id name status busy labels first confirmed=""
+  seen="$hb/tripwire_seen"
+  mkdir -p "$hb" 2> /dev/null
+  bad=$(tripwire_rows "$now")
+  new=""
+  while IFS=$'\t' read -r id name status busy labels; do
+    [ -n "$id$name" ] || continue
+    first=$(awk -F'\t' -v id="$id" '$1 == id && !f { print $6; f = 1 }' "$seen" 2> /dev/null)
+    if [[ "$first" =~ ^[0-9]+$ ]]; then
+      confirmed="$confirmed$(printf '%s\t%s\t%s\t%s\t%s\t%s' "$id" "$name" "$status" "$busy" "$labels" "$first")"$'\n'
+      ghr_log "TRIPWIRE confirmed foreign runner id=$id name=$(printf '%s' "$name" | head -c 100) (second consecutive sighting)"
+    else
+      first=$now
+      ghr_log "TRIPWIRE sighting 1/2 foreign runner id=$id name=$(printf '%s' "$name" | head -c 100) labels=$(printf '%s' "$labels" | head -c 100); latches if seen again next heartbeat"
+    fi
+    new="$new$(printf '%s\t%s\t%s\t%s\t%s\t%s' "$id" "$name" "$status" "$busy" "$labels" "$first")"$'\n'
+  done <<< "$bad"
+  ( umask 077; printf '%s' "$new" > "$seen.tmp.$$" && mv -f "$seen.tmp.$$" "$seen" ) 2> /dev/null \
+    || { rm -f "$seen.tmp.$$" 2> /dev/null; ghr_log "WARN cannot write $seen"; }
+  [ -n "$confirmed" ] || return 0
+  tripwire_write "$now" "$confirmed"
+}
+
+# tripwire_write NOW CONFIRMED_ROWS — create the latch file, or append rows not yet recorded in it.
+# File lines: a `#` comment, `latched_at=<iso>`, one `row<TAB>id<TAB>name<TAB>status<TAB>busy<TAB>
+# labels<TAB>first_seen=<iso><TAB>confirmed=<iso>` per runner, and `alert=...` lines (tripwire_alert).
+tripwire_write() {
+  local now=$1 rows=$2 f="$GHR_HB_ROOT/tripwire" out="" id name status busy labels first
+  while IFS=$'\t' read -r id name status busy labels first; do
+    [ -n "$id$name" ] || continue
+    if [ -e "$f" ] && awk -F'\t' -v id="$id" '$1 == "row" && $2 == id { f = 1 } END { exit !f }' "$f" 2> /dev/null; then
+      continue
+    fi
+    out="$out$(printf 'row\t%s\t%s\t%s\t%s\t%s\tfirst_seen=%s\tconfirmed=%s' "$id" "$name" "$status" "$busy" "$labels" "$(iso_utc "$first")" "$(iso_utc "$now")")"$'\n'
+  done <<< "$rows"
+  if [ ! -e "$f" ]; then
+    out="# ghr tripwire: foreign runner(s) seen on two consecutive heartbeats; the pool publishes down until an operator deletes this file"$'\n'"latched_at=$(iso_utc "$now")"$'\n'"$out"
+    ghr_log "TRIPWIRE latched: $f"
+  fi
+  [ -n "$out" ] || return 0
+  printf '%s' "$out" >> "$f" 2> /dev/null || ghr_log "ERROR cannot write tripwire file $f"
+}
+
+# tripwire_alert NOW — while the latch file exists and no alert has been delivered for it, run the
+# operator's ALERT_CMD (absolute path to an executable; config) as `ALERT_CMD tripwire` with a
+# plain-text message on stdin, time-boxed to ALERT_TIMEOUT_SECS. The outcome is appended to the
+# latch file as `alert=sent|failed|unset ...`. A failed hook is retried on later heartbeats up to
+# ALERT_MAX_ATTEMPTS failures; a latch from before this feature (no alert line) alerts once too.
+# WHY retry: the alert is the only signal of a latch (nothing routes on the published state), so one
+# lost delivery would be the same silent latch this exists to prevent.
+# NOTE: runner names and labels come from the org and reach the hook only on stdin, never on argv
+# and never through eval.
+tripwire_alert() {
+  local now=$1 f="$GHR_HB_ROOT/tripwire" last fails cmd=${ALERT_CMD:-} tmo=${ALERT_TIMEOUT_SECS:-10}
+  local max=${ALERT_MAX_ATTEMPTS:-10} msg pid rc deadline
+  [ -e "$f" ] || return 0
+  last=$(grep '^alert=' "$f" 2> /dev/null | tail -1)
+  case "$last" in alert=sent*) return 0 ;; esac
+  if [ -z "$cmd" ]; then
+    ghr_log "ERROR tripwire latched but ALERT_CMD is unset: nobody is notified (set ALERT_CMD in the config)"
+    case "$last" in alert=unset*) ;; *) printf 'alert=unset %s\n' "$(iso_utc "$now")" >> "$f" 2> /dev/null ;; esac
+    return 0
+  fi
+  fails=$(grep -c '^alert=failed' "$f" 2> /dev/null)
+  [ "${fails:-0}" -lt "$max" ] || return 0
+  if [[ "$cmd" != /* ]] || ! [ -x "$cmd" ]; then
+    rc=126
+    ghr_log "ERROR ALERT_CMD is not an absolute path to an executable: $cmd"
+  else
+    [[ "$tmo" =~ ^[1-9][0-9]{0,3}$ ]] || tmo=10
+    msg="$(hostname 2> /dev/null || echo unknown-host): ghr tripwire latched; the pool publishes down until an operator deletes $f."$'\n'"$(cat "$f" 2> /dev/null)"
+    # CRITICAL: own process group (set -m), so a timeout kills the hook's children too; an orphan
+    # would hold the heartbeat's log pipe open.
+    set -m
+    "$cmd" tripwire <<< "$msg" >&2 &
+    pid=$!
+    set +m
+    deadline=$(( $(date -u +%s) + tmo ))
+    while kill -0 "$pid" 2> /dev/null; do
+      if [ "$(date -u +%s)" -ge "$deadline" ]; then
+        kill -TERM -- "-$pid" 2> /dev/null
+        sleep 1
+        kill -KILL -- "-$pid" 2> /dev/null
+        ghr_log "ERROR ALERT_CMD timed out after ${tmo}s"
+        break
+      fi
+      sleep 1
+    done
+    wait "$pid" 2> /dev/null; rc=$?
+  fi
+  if [ "$rc" -eq 0 ]; then
+    ghr_log "tripwire alert sent via ALERT_CMD"
+    printf 'alert=sent %s\n' "$(iso_utc "$now")" >> "$f" 2> /dev/null
+  else
+    if [ "$(( ${fails:-0} + 1 ))" -lt "$max" ]; then
+      ghr_log "ERROR tripwire alert failed (rc=$rc, attempt $(( ${fails:-0} + 1 ))/$max); retried next heartbeat"
+    else
+      ghr_log "ERROR tripwire alert failed (rc=$rc, attempt $max/$max); giving up, nobody is notified"
+    fi
+    printf 'alert=failed %s rc=%s\n' "$(iso_utc "$now")" "$rc" >> "$f" 2> /dev/null
+  fi
+  return 0
 }
 
 # ── ios demand probe ──────────────────────────────────────────────────────────
@@ -387,18 +513,15 @@ main() {
   now=$(date -u +%s)
   state=$(compute_state "$GHR_STATE_DIR" "$now" "$tmp" "$GHR_HB_ROOT/hb")
   ghr_log "state=$state"
-  bad=$(tripwire_names "$now" < "$tmp")
-  if [ -n "$bad" ]; then
-    ghr_log "TRIPWIRE foreign runner(s) in org: $(printf '%s' "$bad" | tr '\n' ' ' | head -c 300)"
-    { date -u +%Y-%m-%dT%H:%M:%SZ; printf '%s\n' "$bad"; } > "$GHR_HB_ROOT/tripwire" 2> /dev/null \
-      || ghr_log "WARN cannot write tripwire file"
-  fi
+  tripwire_observe "$now" < "$tmp"
   # Latched: while the tripwire file exists the pool is not trusted, whatever the slots say.
   if [ -e "$GHR_HB_ROOT/tripwire" ]; then state=down; ghr_log "tripwire latched: publishing down"; fi
   for repo in ${CONSUMER_REPOS//,/ }; do
     [[ "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { ghr_log "WARN skipping invalid repo: $repo"; rc=1; continue; }
     write_state_var "$repo" "${state%%/*}@${now}${state#"${state%%/*}"}" || { ghr_log "ERROR variable write failed: $repo"; rc=1; }
   done
+  # AFTER the publish loop and time-boxed (ALERT_TIMEOUT_SECS): the hook never delays the publish.
+  tripwire_alert "$now"
   # AFTER the publish loop and time-boxed: the probe never delays or blocks the published state.
   probe_ios_demand "$(date -u +%s)"
   exit "$rc"

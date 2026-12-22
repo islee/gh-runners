@@ -4,7 +4,8 @@
 
 Keeps N single-use ("JIT") GitHub Actions runners alive on one Apple Silicon Mac, inside a Lima VM
 (plus, optionally, one on-demand Tart macOS VM for Xcode builds), and publishes whether the pool is
-healthy so callers can fall back to GitHub-hosted runners.
+healthy (repo variable `SELF_HOSTED_STATE`, for a consumer that routes on it), and alerts the operator
+through a configurable hook when a foreign runner appears in the org.
 Org-level JIT runners need no repo registration; each slot mints a one-job runner, runs it in a
 container, and repeats. Everything org-specific comes from one config file; nothing is hardcoded.
 
@@ -25,7 +26,7 @@ LaunchDaemon dev.ghr.slot.light-N  (_ghrctl)        LaunchDaemon dev.ghr.heartbe
 | `slot-loop.sh <class> <n>` | `_ghrctl` | Forever loop, state file, backoff 30 to 300 s, graceful SIGTERM; the ios capacity lease and the supabase yield |
 | `launch.sh <class> <n>` | `ghr` via sudo | Privilege boundary: validates args/stdin/image, pool ensure, LAN preflight, `docker run` (light) / per-job Lima VM (supabase) / per-job Tart VM (ios) |
 | `pool.sh ensure\|rebuild` | `ghr` | Clone/start the Lima pool VM (`rebuild` is a stub) |
-| `heartbeat.sh` | `_ghrstate` | Computes the state (`down`, `ok`, `ok@<ts>/sat=<classes>`, `saturated`), writes the repo variable, runs the tripwire and the ios demand probe |
+| `heartbeat.sh` | `_ghrstate` | Computes the state (`down`, `ok`, `ok@<ts>/sat=<classes>`, `saturated`), writes the repo variable, runs the tripwire and its alert hook (`ALERT_CMD`) and the ios demand probe |
 | `install.sh` | root | Accounts, dirs, sudoers, scripts, config, plists; `--dry-run`, `--uninstall [--purge]` |
 | `reload-slot.sh` | root (one-shot LaunchDaemon) | Waits for a busy slot daemon to exit, then bootstraps its new plist (scheduled by `install.sh`) |
 | `launchd/*.plist` | root | Templates for slot / heartbeat / pool daemons (`@PLACEHOLDER@` rendered by install.sh) |
@@ -53,8 +54,10 @@ LaunchDaemon dev.ghr.slot.light-N  (_ghrctl)        LaunchDaemon dev.ghr.heartbe
    `ALLOWED_LABELS` (empty = refuse everything), then a JSON-safe charset. Name regex is anchored.
 4. **Two Apps, two keys, two accounts.** Runner App (mint/delete runners) and state App (variables +
    runner read) are never mixed; each key is 0400 and owned by its role account.
-5. **Fail toward hosted.** Any doubt (stale slot file, stuck slot, runner list unreachable) means
-   `down` or no update; `pick-runner` treats anything but a fresh `ok` as "use hosted".
+5. **Distrust on doubt.** Any doubt (stale slot file, stuck slot, runner list unreachable) means
+   `down` or no update. A router that reads the variable should treat anything but a fresh `ok` as
+   "use hosted"; jobs pinned to a pool label ignore it and queue, which is why a tripwire latch is
+   also pushed to the operator (`ALERT_CMD`, gotcha 9).
 6. **Scripts are source-guarded** (`main` runs only when executed) so bats can call the functions.
 7. **Tests are offline.** `tests/helpers.bash` generates a throwaway RSA key per test and shims
    `curl`/`limactl`/`sudo`; negative assertions use `refute` (a bare `! cmd` is a no-op under `set -e`).
@@ -73,7 +76,30 @@ sudo slots/install.sh --uninstall [--purge]
 bash slots/tests/run-bats.sh                         # or: pre-commit run --all-files
 ```
 
-Operator clears a tripwire by deleting `/var/db/ghr/tripwire` after removing the foreign runner.
+Operator clears a tripwire by deleting `/var/db/ghr/tripwire` after removing the foreign runner
+(read the file first: it records which runner and when). Before relying on the alert, fire the hook
+once by hand as the heartbeat account: `echo test | sudo -u _ghrstate "$ALERT_CMD" tripwire`.
+
+### Alert hook (`ALERT_CMD`)
+
+`ALERT_CMD` in `slots.env` is an absolute path to an executable you provide. The heartbeat runs it
+as `_ghrstate` with one argument (the event kind, `tripwire`) and a plain-text message on stdin (host
+name, then the tripwire file), and kills its process group after `ALERT_TIMEOUT_SECS` (10). Exit 0
+means delivered. A non-zero exit, a timeout or a bad path is retried on every heartbeat, up to
+`ALERT_MAX_ATTEMPTS` (10) failures; each attempt is appended to the tripwire file as
+`alert=sent|failed|unset <time>`. Empty `ALERT_CMD` = no alert, and every latched heartbeat logs
+`ERROR tripwire latched but ALERT_CMD is unset`. `slots.env` is world-readable, so a webhook URL
+or token never goes in it: the hook reads it from its own 0400 file owned by `_ghrstate`. A sketch
+for a chat webhook that takes `{"text": ...}`, keeping the URL off argv:
+
+```bash
+#!/bin/bash
+# /usr/local/libexec/ghr-alert (root:wheel 0755); URL in /var/db/_ghrstate/alert-webhook-url (0400 _ghrstate)
+set -euo pipefail
+body=$(python3 -I -c 'import json,sys; print(json.dumps({"text": "ghr " + sys.argv[1] + ": " + sys.stdin.read()[:3000]}))' "$1")
+printf 'url = "%s"\n' "$(cat /var/db/_ghrstate/alert-webhook-url)" \
+  | curl -fsS --max-time 8 -K - -H 'Content-Type: application/json' --data-binary "$body" > /dev/null
+```
 
 ## Gotchas
 
@@ -89,16 +115,29 @@ Operator clears a tripwire by deleting `/var/db/ghr/tripwire` after removing the
    abandoned; if busy, the job finishes first. A second signal kills the launch. `ExitTimeOut`
    is 21700 s to match the 6 h job limit. The sudo'd launch cannot be signalled by `_ghrctl`;
    deleting the runner makes the in-container listener exit, which ends it.
-7. `ok` does not look at the job queue, so a queue stuck behind a healthy-looking pool is invisible to
-   the published state; the org-side rescuer covers that case. (Only the optional ios demand probe
-   reads the queue, and only to wake the ios slot; it needs the State App's `Actions: read`.)
+7. `ok` does not look at the job queue, so a job queued behind a healthy-looking pool is invisible
+   to the published state, and nothing on the host alerts on it. (Only the optional ios demand probe
+   reads the queue, and only to wake the ios slot; it needs the State App's `Actions: read`.) This is
+   deliberate: an alert on "queued too long" needs the job queue of every consumer repo on every
+   heartbeat (the State App's `Actions: read` becomes mandatory, plus a run and jobs listing per repo
+   inside the 60 s cycle), a threshold above the longest legitimate wait behind a saturated class,
+   and per-job dedup state. That is the rescuer's logic, not a heartbeat probe, and a host-side check
+   still could not report a dead host or heartbeat. Cover it off the host if needed: watch the age
+   of `SELF_HOSTED_STATE`'s epoch (dead host/heartbeat) and queued-job age (stuck queue) from
+   another machine, e.g. the optional rescuer host.
    "Stuck" is judged from GitHub runner status instead: a slot in idle-prep/registered/backoff
    for over 120 s whose runner is not `online` marks the pool `down`. Slot files with a
    timestamp more than 5 s in the future also read as `down`.
 8. `sudo` may leave the caller's `HOME`; `launch` re-derives `ghr`'s home before touching Lima.
 9. Tripwire: a foreign runner name, a slot number beyond the configured count, or custom labels
-   differing from the class label are latched in `/var/db/ghr/tripwire`; while it exists the
-   published state is `down`. Delete the file after fixing the org. Exception for scale-down: a slot
+   differing from the class label is a *sighting*. The same runner id sighted on two consecutive
+   successful runner listings latches `/var/db/ghr/tripwire`: `latched_at=`, one `row` line per
+   runner (id, name, status, busy, labels, `first_seen=`, `confirmed=`) and the `alert=` lines; an
+   existing file is only appended to, never rewritten. Pending sightings live in
+   `/var/db/ghr/hb/tripwire_seen`; a listing without the runner forgets it, a failed listing changes
+   nothing. While the file exists the published state is `down` and the alert hook runs until
+   delivered. Delete the file after fixing the org. WHY two sightings: one sighting once latched on
+   the pool's own runner, and the latch then went unnoticed for weeks. Exception for scale-down: a slot
    above the count is *retiring*, not foreign, while its own loop keeps its state file fresh
    (`RETIRE_SECS`, 180 s), so lowering `LIGHT_SLOTS`/`SUPABASE_SLOTS` doesn't trip on runners it is
    still releasing.
@@ -118,7 +157,8 @@ Operator clears a tripwire by deleting `/var/db/ghr/tripwire` after removing the
 15. Saturation is per class: a class is saturated when ALL its configured slots have been busy for
    60 s. Published as `ok@<ts>/sat=supabase` (sorted, comma-joined classes) when only some classes
    are saturated, plain `saturated@<ts>` only when every configured class is, `down@<ts>` beats
-   everything. Consumers route a job to hosted when its label's class is listed in `sat=`.
+   everything. A router may send a job to hosted when its label's class is listed in `sat=`; a
+   pinned job just queues.
 16. Re-running `install.sh` while jobs run is safe: a slot whose plist is unchanged only gets
    `launchctl kill SIGTERM` (the loop finishes its job, KeepAlive relaunches it within the 30 s
    ThrottleInterval with the new scripts). A changed plist is installed, booted out and, if the old
@@ -128,7 +168,7 @@ Operator clears a tripwire by deleting `/var/db/ghr/tripwire` after removing the
 17. Remote slots: `REMOTE_SLOTS="supabase-5"` in the Mac's config lists slots served by another
    host. The heartbeat accepts those runner names in the tripwire (labels still checked), counts each
    as one more slot of its class for saturation, and treats a remote runner that is busy OR
-   offline/absent as busy (an unreachable host adds no capacity, so jobs still spill to hosted). A
+   offline/absent as busy (an unreachable host adds no capacity, so a router still spills to hosted). A
    remote slot has no state file and never makes the state `down`. Entries must match
    `(light|supabase)-<n>`, and `n` must be above the class's local count; others are ignored with a
    log line. An unlisted `ghr-supabase-5` still latches the tripwire.

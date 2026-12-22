@@ -3,8 +3,10 @@
 Purpose: a job routed to a self-hosted label (default prefix `ghr-`) stays queued until GitHub's own
 timeout if the pool dies after routing (power, network, wedged slot). GitHub never moves a queued job,
 and the pool's own heartbeat can't see the queue. This finds jobs queued longer than MAX_WAIT_MIN on
-such a label, cancels their run and re-runs it, so the routing step (e.g. a pick-runner reusable
-workflow) re-evaluates and, with the pool down, picks a GitHub-hosted runner.
+such a label, cancels their run and re-runs it, so the routing step (a consumer-side job that reads
+SELF_HOSTED_STATE) re-evaluates and, with the pool down, picks a GitHub-hosted runner. Optional: with
+jobs pinned to a pool label there is no routing step and a re-run lands on the same label, so this
+has nothing to do (see README.md).
 
 Context: runs OFF the pool (a container on another always-on host) so a pool outage can't take it
 down too. Every INTERVAL_SEC (0 = one pass and exit). Worst-case rescue latency is about

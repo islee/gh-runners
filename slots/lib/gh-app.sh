@@ -65,6 +65,10 @@ ghr_load_config() {
   : "${IOS_STUCK_SECS:=600}"
   : "${IOS_LAN_PROBES:=}"
   : "${PVE_SLOTS:=}"
+  # Alert hook (heartbeat.sh tripwire_alert): empty = no alert, logged as an ERROR on every latch.
+  : "${ALERT_CMD:=}"
+  : "${ALERT_TIMEOUT_SECS:=10}"
+  : "${ALERT_MAX_ATTEMPTS:=10}"
   : "${ORG:=}"
   [[ "$ORG" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || { ghr_log "ERROR ORG missing/invalid in config"; return 1; }
   [[ "$RUNNER_GROUP_ID" =~ ^[0-9]+$ ]] || { ghr_log "ERROR RUNNER_GROUP_ID must be numeric"; return 1; }

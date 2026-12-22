@@ -2,8 +2,14 @@
 
 ## Purpose
 
-A routing step (for example a `pick-runner` reusable workflow) sends a job to a self-hosted label only
-while the pool looks healthy. If the pool dies after that decision (power, network, a wedged slot),
+**Optional, and useful only with a router.** If consumer jobs pin `runs-on:` to a pool label (no
+routing step), a re-run goes straight back to the same label, so the rescuer has nothing to do: run
+only the `usage` service from this directory, and cover a stuck queue some other way (see
+`slots/README.md`, gotcha 7). The pool's own failure signal in that setup is the heartbeat's alert
+hook (`ALERT_CMD`), not this container.
+
+A routing step (for example a small reusable workflow that reads `SELF_HOSTED_STATE`) sends a job to
+a self-hosted label only while the pool looks healthy. If the pool dies after that decision (power, network, a wedged slot),
 the job sits queued until GitHub's own timeout: GitHub never moves a queued job to another runner,
 and the pool's heartbeat can't see GitHub's queue.
 
