@@ -26,6 +26,9 @@ OWNBADLABEL='{"id":78,"name":"ghr-light-2","status":"online","busy":false,"label
 NOLABEL='{"id":79,"name":"ghr-light-7","status":"offline","busy":false,"labels":[]}'
 INVALID='{"id":77,"name":"intruder","status":"online","busy":false,"labels":[{"name":"ghr-light"}]}'
 
+# teardown — remove the one file a test creates outside its own temp dir (a link in /tmp).
+teardown() { if [ -n "${link:-}" ]; then rm -f "$link"; fi; }
+
 setup() {
   slots_setup
   export GHR_STATE_DIR="$W/state" GHR_HB_ROOT="$W/hbroot"
@@ -381,6 +384,36 @@ ISO='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z'
   [[ "$output" == *"(offending: $W_REAL/wdir)"* ]] || false
   [ ! -e "$ALERT_LOG" ]
   chmod 0755 "$W/wdir"
+}
+
+@test "ALERT_CMD: a sticky directory (/tmp) on the path is refused outside test mode" {
+  # /tmp/../../usr/bin/true walks through /tmp (sticky, other-writable) to a root-owned no-op
+  printf 'ALERT_CMD=%s\n' "/tmp/../../usr/bin/true" >> "$W/slots.env"
+  unset GHR_ALERT_TEST_MODE GHR_ALERT_OWNER_UID
+  beat "$INVALID"
+  [[ "$output" == *"ERROR ALERT_CMD refused"*"tmp)"* ]] || false
+  grep -q '^alert=failed .* rc=126 ' "$TW"
+  # positive control: in test mode the sticky exception lets the same path through
+  rm -f "$TW"; export GHR_ALERT_TEST_MODE=1
+  beat "$INVALID"
+  grep -q '^alert=sent ' "$TW"
+}
+
+@test "ALERT_CMD: a link that is not owned by an accepted owner is refused, even in a sticky dir in test mode" {
+  link=$(mktemp -u /tmp/ghr-tw-link.XXXXXX)
+  ln -s /usr/bin/true "$link"
+  printf 'ALERT_CMD=%s\n' "$link" >> "$W/slots.env"
+  # the link belongs to the test user; make that user foreign
+  GHR_ALERT_OWNER_UID=$(( $(id -u) + 1 ))
+  beat "$INVALID"
+  linkname=${link##*/}
+  [[ "$output" == *"ERROR ALERT_CMD refused"*"tmp/$linkname)"* ]] || false
+  grep -q '^alert=failed .* rc=126 ' "$TW"
+  # positive control: the same link with its owner accepted is followed
+  rm -f "$TW"; GHR_ALERT_OWNER_UID=$(id -u)
+  beat "$INVALID"
+  rm -f "$link"
+  grep -q '^alert=sent ' "$TW"
 }
 
 @test "GHR_ALERT_OWNER_UID without GHR_ALERT_TEST_MODE=1 is ignored with a WARN (the hook must then be root-owned)" {

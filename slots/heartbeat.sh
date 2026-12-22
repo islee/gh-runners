@@ -385,14 +385,16 @@ alert_rows_capped() {
 
 # alert_cmd_ok CMD — resolve the absolute path CMD one component at a time from /, and print the
 # resolved path and return 0 when every real directory entered and the final executable regular file
-# are owned by root and not group- or other-writable (a root-owned sticky directory such as /tmp may
-# be other-writable: nobody else can replace what lies below it). A symlink, of a file or of a
-# directory, is followed only once the directory holding it has passed: a link in a writable
-# directory could be repointed by another user to any root-owned executable (/bin/sh).
+# are owned by root and not group- or other-writable. A symlink, of a file or of a directory, is
+# followed only once the directory holding it has passed and when the link itself is owned by root:
+# a link in a writable directory could be repointed by another user to any root-owned executable
+# (/bin/sh to run their input, /usr/bin/true to silence the alert). Sticky directories such as /tmp
+# are refused too: another user can plant a link there under a name the hook path expects.
 # Prints the offending path and returns 1 otherwise. The caller executes the printed path, never CMD
 # itself, so a symlink cannot be swapped between the check and the run.
-# GHR_ALERT_OWNER_UID adds one more accepted owner, and only when GHR_ALERT_TEST_MODE=1 (bats sets
-# both; test files cannot be owned by root); outside that mode it is ignored with a WARN.
+# Test mode only (GHR_ALERT_TEST_MODE=1; bats sets it, test files cannot be owned by root and live
+# under a temp dir): GHR_ALERT_OWNER_UID adds one more accepted owner (outside that mode it is
+# ignored with a WARN), and a root-owned sticky directory may be other-writable.
 # WHY: the hook runs as the heartbeat account on every alert; a hook anyone else can replace would
 # run their code there and could swallow the only signal of a latch.
 alert_cmd_ok() {
@@ -407,7 +409,7 @@ alert_cmd_ok() {
   [[ "$cmd" == /* ]] || { printf '%s\n' "$cmd"; return 1; }
   python3 -I -c '
 import os, stat, sys
-p, extra = sys.argv[1], sys.argv[2]
+p, extra, test_mode = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
 owners = {0} | ({int(extra)} if extra.isdigit() else set())
 
 
@@ -418,7 +420,7 @@ def refuse(q):
 
 def check(q):
     st = os.lstat(q)
-    sticky_root = stat.S_ISDIR(st.st_mode) and st.st_mode & stat.S_ISVTX and st.st_uid == 0
+    sticky_root = test_mode and stat.S_ISDIR(st.st_mode) and st.st_mode & stat.S_ISVTX and st.st_uid == 0
     if st.st_uid not in owners or (st.st_mode & 0o022 and not sticky_root):
         refuse(q)
     return st
@@ -442,6 +444,8 @@ while todo:
     except OSError:
         refuse(nxt)
     if stat.S_ISLNK(st.st_mode):
+        if st.st_uid not in owners:
+            refuse(nxt)
         hops += 1
         if hops > 40:
             refuse(p)
@@ -457,7 +461,7 @@ while todo:
 if not stat.S_ISREG(os.lstat(cur).st_mode) or not os.access(cur, os.X_OK):
     refuse(cur)
 print(cur)
-' "$cmd" "$extra"
+' "$cmd" "$extra" "${GHR_ALERT_TEST_MODE:-0}"
 }
 
 # alert_run KIND MSG — run `ALERT_CMD KIND` with MSG on stdin, time-boxed to ALERT_TIMEOUT_SECS

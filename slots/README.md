@@ -98,10 +98,12 @@ max 30). Exit 0 means delivered.
   `alert=sent|failed|unset <time> [rc=N] at=<epoch>`.
 
 `ALERT_CMD` is resolved one component at a time from `/`, and the resolved file is what runs. Every
-real directory on the way and the file itself must be owned by root and not group- or other-writable
-(a root-owned sticky directory such as `/tmp` is allowed); a symlink, of the file or of a directory,
-is followed only after the directory holding it has passed, so a link in a writable directory (which
-another user could repoint, e.g. to `/bin/sh`) is refused (`ERROR ALERT_CMD refused`, counted as
+real directory on the way and the file itself must be owned by root and not group- or other-writable,
+sticky directories included: **the hook must not live under `/tmp`** or any other shared directory,
+where another user can plant a link under the expected name. A symlink, of the file or of a
+directory, is followed only when it is owned by root and the directory holding it has passed, so a
+link another user could repoint (to `/bin/sh`, or to `/usr/bin/true` to silence the alert) is
+refused (`ERROR ALERT_CMD refused`, counted as
 a failure). Empty
 `ALERT_CMD` = no alert, logged as an ERROR on each warning and latched heartbeat. Runner names and
 labels reach the message limited to printable ASCII, but they are still chosen by whoever registered
