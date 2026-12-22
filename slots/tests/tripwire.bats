@@ -1,14 +1,23 @@
 #!/usr/bin/env bats
 # shellcheck disable=SC2034  # globals consumed by the sourced script under test
 # Tests for the heartbeat's foreign-runner tripwire latch and its alert hook (slots/heartbeat.sh
-# tripwire_observe / tripwire_write / tripwire_alert): two consecutive sightings of the same runner id
-# latch, the latch file records the rows, ALERT_CMD runs once per latch (retried while it fails).
+# tripwire_observe / tripwire_write / tripwire_alert):
+#   - a non-fleet name or wrong labels latches on the first listing;
+#   - a valid fleet name with the right labels above the slot count (the "grace" shape, which can be
+#     the pool's own runner mid-change) latches when foreign rows are in two consecutive successful
+#     listings, whatever their ids;
+#   - the latch file records the rows; ALERT_CMD runs once per latch, retried while it fails.
 # End to end through `bash heartbeat.sh` with the curl shim from helpers.bash. Offline.
 
 load helpers
 
 GOOD='{"id":1,"name":"ghr-light-1","status":"online","busy":false,"labels":[{"name":"ghr-light"}]},{"id":2,"name":"ghr-light-2","status":"online","busy":false,"labels":[{"name":"ghr-light"}]},{"id":3,"name":"ghr-light-3","status":"online","busy":false,"labels":[{"name":"ghr-light"}]}'
-FOREIGN='{"id":99,"name":"intruder","status":"online","busy":true,"labels":[{"name":"ghr-light"},{"name":"self-hosted"}]}'
+# grace shape: valid fleet name, right labels, slot number above LIGHT_SLOTS=3, no state file
+GRACE='{"id":99,"name":"ghr-light-7","status":"online","busy":true,"labels":[{"name":"ghr-light"}]}'
+# grace_id ID — the grace-shape runner under another id (re-registered)
+grace_id() { printf '{"id":%s,"name":"ghr-light-7","status":"online","busy":false,"labels":[{"name":"ghr-light"}]}' "$1"; }
+INVALID='{"id":77,"name":"intruder","status":"online","busy":false,"labels":[{"name":"ghr-light"}]}'
+BADLABEL='{"id":78,"name":"ghr-light-7","status":"online","busy":false,"labels":[{"name":"ghr-light"},{"name":"self-hosted"}]}'
 
 setup() {
   slots_setup
@@ -41,118 +50,153 @@ beat() {
 with_hook() { printf 'ALERT_CMD=%s\n' "$W/alert-hook" >> "$W/slots.env"; }
 published() { grep '^BODY ' "$CURL_LOG" | tail -1 | sed -n 's/.*"value":"\([^"@]*\)@.*/\1/p'; }
 alert_calls() { if [ -e "$ALERT_LOG" ]; then grep -c '^CALL ' "$ALERT_LOG" || true; else echo 0; fi; }
+ISO='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z'
 
-@test "one sighting: logged as a sighting, no latch, no alert, state stays ok" {
+@test "grace shape, one sighting: logged, no latch, no alert, state stays ok" {
   with_hook
-  beat "$FOREIGN"
+  beat "$GRACE"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"TRIPWIRE sighting 1/2"*"id=99"*"intruder"* ]]
+  [[ "$output" == *"TRIPWIRE foreign runner (grace) id=99 name=ghr-light-7"* ]] || false
+  [[ "$output" == *"TRIPWIRE grace: latches if any foreign runner is listed again next heartbeat"* ]] || false
   [ ! -e "$TW" ]
   [ "$(published)" = ok ]
   [ "$(alert_calls)" = 0 ]
-  # the sighting is remembered for the next heartbeat
-  grep -q $'^99\tintruder\t' "$GHR_HB_ROOT/hb/tripwire_seen"
+  grep -q $'^99\tghr-light-7\t' "$GHR_HB_ROOT/hb/tripwire_seen"
 }
 
-@test "two consecutive same-id sightings: latch, row recorded, alert invoked once across further heartbeats" {
+@test "grace shape, two consecutive sightings: latch, row recorded, alert invoked once across further heartbeats" {
   with_hook
-  beat "$FOREIGN"
+  beat "$GRACE"
   [ ! -e "$TW" ]
-  beat "$FOREIGN"
+  beat "$GRACE"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"TRIPWIRE confirmed foreign runner id=99"* ]]
-  [[ "$output" == *"tripwire alert sent via ALERT_CMD"* ]]
-  [ -e "$TW" ]
+  [[ "$output" == *"TRIPWIRE latch: foreign rows in two consecutive listings"* ]] || false
+  [[ "$output" == *"tripwire alert sent via ALERT_CMD"* ]] || false
   [ "$(published)" = down ]
-  # the recorded row: id, name, status, busy, labels, first_seen, confirmed
-  grep -Eq $'^row\t99\tintruder\tonline\ttrue\tghr-light,self-hosted\tfirst_seen=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z\tconfirmed=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$' "$TW"
-  grep -Eq '^latched_at=[0-9]{4}-' "$TW"
+  # the recorded row: id, name, status, busy, labels, kind, first_seen, recorded
+  grep -Eq "^row	99	ghr-light-7	online	true	ghr-light	kind=grace	first_seen=$ISO	recorded=$ISO\$" "$TW"
+  grep -Eq "^latched_at=$ISO\$" "$TW"
   grep -q '^alert=sent ' "$TW"
   # the hook got the kind on argv and the latch file's rows on stdin
   [ "$(alert_calls)" = 1 ]
   grep -q '^CALL tripwire$' "$ALERT_LOG"
-  grep -q $'^row\t99\tintruder' "$ALERT_LOG"
+  grep -q $'^row\t99\tghr-light-7' "$ALERT_LOG"
   # still present on the next two heartbeats: still down, no second alert, no duplicate row
-  beat "$FOREIGN"
-  beat "$FOREIGN"
+  beat "$GRACE"
+  beat "$GRACE"
   [ "$(published)" = down ]
   [ "$(alert_calls)" = 1 ]
   [ "$(grep -c $'^row\t99\t' "$TW")" -eq 1 ]
 }
 
-@test "sighting, clean, sighting: no latch (the clean listing forgets the first sighting)" {
+@test "a foreign runner with a NEW id on every heartbeat still latches on the 2nd listing; both rows recorded" {
   with_hook
-  beat "$FOREIGN"
+  beat "$(grace_id 501)"
+  [ ! -e "$TW" ]
+  beat "$(grace_id 502)"
+  [ -e "$TW" ]
+  [ "$(published)" = down ]
+  grep -q $'^row\t501\tghr-light-7\t' "$TW"
+  grep -q $'^row\t502\tghr-light-7\t' "$TW"
+  [ "$(alert_calls)" = 1 ]
+}
+
+@test "a non-fleet name latches on the FIRST listing" {
+  with_hook
+  beat "$INVALID"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"TRIPWIRE latch: a non-fleet name or wrong labels"* ]] || false
+  [ "$(published)" = down ]
+  grep -Eq "^row	77	intruder	online	false	ghr-light	kind=immediate	first_seen=$ISO	recorded=$ISO\$" "$TW"
+  [ "$(alert_calls)" = 1 ]
+}
+
+@test "a runner with NO labels latches on the FIRST listing and its empty labels field is kept in the row" {
+  with_hook
+  beat '{"id":79,"name":"ghr-light-7","status":"offline","busy":false,"labels":[]}'
+  [ "$(published)" = down ]
+  grep -q $'^row\t79\tghr-light-7\toffline\tfalse\t\tkind=immediate\tfirst_seen=' "$TW"
+  [ "$(alert_calls)" = 1 ]
+}
+
+@test "a fleet name with labels that do not match the pool's label set latches on the FIRST listing" {
+  with_hook
+  beat "$BADLABEL"
+  [ "$(published)" = down ]
+  grep -q $'^row\t78\tghr-light-7\tonline\tfalse\tghr-light,self-hosted\tkind=immediate' "$TW"
+  [ "$(alert_calls)" = 1 ]
+}
+
+@test "grace shape: one sighting then clean -> no latch; sighting, clean, sighting -> no latch" {
+  with_hook
+  beat "$GRACE"
   beat ""
   [ "$status" -eq 0 ]
+  [ ! -e "$TW" ]
   [ ! -s "$GHR_HB_ROOT/hb/tripwire_seen" ]
-  beat "$FOREIGN"
-  [[ "$output" == *"TRIPWIRE sighting 1/2"* ]]
+  [ "$(published)" = ok ]
+  beat "$GRACE"
   [ ! -e "$TW" ]
   [ "$(published)" = ok ]
   [ "$(alert_calls)" = 0 ]
 }
 
-@test "two sightings of DIFFERENT ids do not latch" {
-  beat '{"id":98,"name":"intruder","status":"online","busy":false,"labels":[]}'
-  beat '{"id":99,"name":"intruder","status":"online","busy":false,"labels":[]}'
-  [ ! -e "$TW" ]
-  [ "$(published)" = ok ]
-}
-
-@test "a failed runner listing between two sightings neither confirms nor forgets" {
-  beat "$FOREIGN"
+@test "a failed runner listing between two grace sightings neither clears nor confirms: the next sighting latches" {
+  beat "$GRACE"
   route GET /orgs/test-org/actions/runners 500 '{}'
   run bash "$SLOTS_DIR/heartbeat.sh"
   [ "$status" -ne 0 ]
   [ ! -e "$TW" ]
-  beat "$FOREIGN"
+  grep -q $'^99\t' "$GHR_HB_ROOT/hb/tripwire_seen"
+  beat "$(grace_id 100)"
   [ -e "$TW" ]
 }
 
 @test "alert hook unset: the latch is still recorded, and the log says clearly that nobody is notified" {
-  beat "$FOREIGN"
-  beat "$FOREIGN"
+  beat "$INVALID"
   [ "$status" -eq 0 ]
-  [ -e "$TW" ]
-  grep -q $'^row\t99\tintruder' "$TW"
+  grep -q $'^row\t77\tintruder' "$TW"
   [ "$(published)" = down ]
-  [[ "$output" == *"ERROR tripwire latched but ALERT_CMD is unset: nobody is notified"* ]]
+  [[ "$output" == *"ERROR tripwire latched but ALERT_CMD is unset: nobody is notified"* ]] || false
   grep -q '^alert=unset ' "$TW"
   [ "$(alert_calls)" = 0 ]
   # the unset line is written once, not on every heartbeat
-  beat "$FOREIGN"
+  beat "$INVALID"
   [ "$(grep -c '^alert=unset' "$TW")" -eq 1 ]
   # configuring the hook later delivers the alert for the standing latch, once
   with_hook
-  beat "$FOREIGN"
-  beat "$FOREIGN"
+  beat "$INVALID"
+  beat "$INVALID"
   [ "$(alert_calls)" = 1 ]
   grep -q '^alert=sent ' "$TW"
 }
 
-@test "a failing hook is retried on later heartbeats until it succeeds, and capped at ALERT_MAX_ATTEMPTS" {
+@test "a failing hook is retried until it succeeds; after ALERT_MAX_ATTEMPTS it gives up but the latch stays and the ERROR names it" {
   with_hook
   echo 3 > "$W/alert.rc"
-  beat "$FOREIGN"
-  beat "$FOREIGN"
-  [[ "$output" == *"ERROR tripwire alert failed (rc=3, attempt 1/10)"* ]]
+  beat "$INVALID"
+  [[ "$output" == *"ERROR tripwire alert failed (rc=3, attempt 1/10)"* ]] || false
   grep -q '^alert=failed .* rc=3$' "$TW"
   echo 0 > "$W/alert.rc"
-  beat "$FOREIGN"
+  beat "$INVALID"
   [ "$(alert_calls)" = 2 ]
   grep -q '^alert=sent ' "$TW"
-  beat "$FOREIGN"
+  beat "$INVALID"
   [ "$(alert_calls)" = 2 ]
   # cap: with 2 allowed failures the hook is not called a third time
   rm -f "$TW" "$ALERT_LOG"
   printf 'ALERT_MAX_ATTEMPTS=2\n' >> "$W/slots.env"
   echo 1 > "$W/alert.rc"
-  beat "$FOREIGN"
-  beat "$FOREIGN"
-  beat "$FOREIGN"
-  [[ "$output" == *"giving up, nobody is notified"* ]]
-  beat "$FOREIGN"
+  beat "$INVALID"
+  beat "$INVALID"
+  [[ "$output" == *"giving up, nobody is notified of the latch in $TW"* ]] || false
+  # the org is clean again, but the latch stays (only an operator clears it) and every heartbeat
+  # logs an ERROR that names it
+  beat ""
+  [ -e "$TW" ]
+  grep -q $'^row\t77\tintruder' "$TW"
+  [ "$(published)" = down ]
+  [[ "$output" =~ ERROR\ tripwire\ LATCHED\ since\ [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z\ \($TW\):\ alert\ gave\ up\ after\ 2\ failed\ attempts ]] || false
   [ "$(alert_calls)" = 2 ]
 }
 
@@ -160,19 +204,17 @@ alert_calls() { if [ -e "$ALERT_LOG" ]; then grep -c '^CALL ' "$ALERT_LOG" || tr
   printf '#!/bin/bash\nsleep 30\n' > "$W/slow-hook"
   chmod 0755 "$W/slow-hook"
   printf 'ALERT_CMD=%s\nALERT_TIMEOUT_SECS=1\n' "$W/slow-hook" >> "$W/slots.env"
-  beat "$FOREIGN"
   start=$(date -u +%s)
-  beat "$FOREIGN"
+  beat "$INVALID"
   [ "$(( $(date -u +%s) - start ))" -lt 15 ]
-  [[ "$output" == *"ALERT_CMD timed out after 1s"* ]]
+  [[ "$output" == *"ALERT_CMD timed out after 1s"* ]] || false
   grep -q '^alert=failed ' "$TW"
 }
 
 @test "a relative or non-executable ALERT_CMD is refused as a failure (never run through a shell)" {
   printf 'ALERT_CMD=alert-hook\n' >> "$W/slots.env"
-  beat "$FOREIGN"
-  beat "$FOREIGN"
-  [[ "$output" == *"ALERT_CMD is not an absolute path to an executable"* ]]
+  beat "$INVALID"
+  [[ "$output" == *"ALERT_CMD is not an absolute path to an executable"* ]] || false
   grep -q '^alert=failed .* rc=126$' "$TW"
   [ "$(alert_calls)" = 0 ]
 }

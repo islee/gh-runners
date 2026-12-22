@@ -130,14 +130,20 @@ printf 'url = "%s"\n' "$(cat /var/db/_ghrstate/alert-webhook-url)" \
    timestamp more than 5 s in the future also read as `down`.
 8. `sudo` may leave the caller's `HOME`; `launch` re-derives `ghr`'s home before touching Lima.
 9. Tripwire: a foreign runner name, a slot number beyond the configured count, or custom labels
-   differing from the class label is a *sighting*. The same runner id sighted on two consecutive
-   successful runner listings latches `/var/db/ghr/tripwire`: `latched_at=`, one `row` line per
-   runner (id, name, status, busy, labels, `first_seen=`, `confirmed=`) and the `alert=` lines; an
-   existing file is only appended to, never rewritten. Pending sightings live in
-   `/var/db/ghr/hb/tripwire_seen`; a listing without the runner forgets it, a failed listing changes
-   nothing. While the file exists the published state is `down` and the alert hook runs until
-   delivered. Delete the file after fixing the org. WHY two sightings: one sighting once latched on
-   the pool's own runner, and the latch then went unnoticed for weeks. Exception for scale-down: a slot
+   differing from the class label flags a runner. A name that is not a fleet name (or slot 0) or
+   wrong labels latch `/var/db/ghr/tripwire` on the first listing. A valid fleet name with the right
+   labels above the configured count gets one listing of grace: it latches when foreign runners are
+   in two consecutive successful listings, WHATEVER their ids (a runner re-registering under a new
+   id every minute still latches). The previous listing's foreign rows live in
+   `/var/db/ghr/hb/tripwire_seen`: a clean listing clears them; a failed listing (any page error)
+   neither clears nor confirms, so an outage between two sightings only delays the latch. The file
+   holds `latched_at=`, one `row` line per runner of both listings (id, name, status, busy, labels,
+   `kind=immediate|grace`, `first_seen=`, `recorded=`) and the `alert=` lines; it is only appended
+   to, never rewritten. While it exists the published state is `down` and the alert hook runs until
+   delivered; once the hook gives up (`ALERT_MAX_ATTEMPTS`), every heartbeat logs `ERROR tripwire
+   LATCHED since <time> (<file>)`. Delete the file after fixing the org. WHY the grace: one sighting
+   once latched on the pool's own runner, and the latch then went unnoticed for weeks. Residual: a
+   grace-shaped runner present only on alternate listings never latches. Exception for scale-down: a slot
    above the count is *retiring*, not foreign, while its own loop keeps its state file fresh
    (`RETIRE_SECS`, 180 s), so lowering `LIGHT_SLOTS`/`SUPABASE_SLOTS` doesn't trip on runners it is
    still releasing.

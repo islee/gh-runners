@@ -31,9 +31,9 @@
 # State App's repo permission "Actions: read". An API failure leaves the file untouched (it ages
 # out after DEMAND_FRESH_SECS in the slot loop) and is only logged.
 # Tripwire: an org runner with a foreign name, a slot number beyond the configured count, or labels
-# differing from the class label is a SIGHTING (logged as TRIPWIRE). The same runner id sighted on two
-# consecutive successful runner listings latches $GHR_HB_ROOT/tripwire (its rows and sighting times
-# are recorded there); while latched the published state is `down` (operator deletes the file), and
+# differing from the class label is logged as TRIPWIRE and latches $GHR_HB_ROOT/tripwire: a non-fleet
+# name or wrong labels at once, a fleet-shaped runner above the count when foreign runners are in two
+# consecutive successful listings (tripwire_observe; rows and times are recorded there); while latched the published state is `down` (operator deletes the file), and
 # the operator's ALERT_CMD is run (see tripwire_alert): with jobs pinned to pool labels nothing acts
 # on `down`, so that alert is the only signal of a latch.
 # NOTE: `ok` does not look at the job queue (only the ios demand probe does), and nothing here alerts
@@ -229,21 +229,21 @@ retiring() {
   [ -n "$ts" ] && [ "$(($3 - ts))" -le "$RETIRE_SECS" ] && [ "$((ts - $3))" -le "$FUTURE_SECS" ]
 }
 
-# tripwire_rows [NOW] < tsv — print the runner rows (`id name status busy labels`, tab separated, as
-# read) of runners that do not belong to this fleet:
-#   - name not matching ghr-(light|supabase|ios)-<n>
-#   - <n> outside 1..<configured slot count> for its class (LIGHT_SLOTS / SUPABASE_SLOTS /
-#     IOS_SLOTS, ios capped at 1), unless
-#     the runner is listed in REMOTE_SLOTS (a slot served by another host) or the slot is retiring
-#     (see retiring)
-#   - custom labels different from the configured label set for its class
-# WHY: a foreign or copied runner in the org can steal jobs meant for the pool.
+# tripwire_rows [NOW] < tsv — print the runner rows of runners that do not belong to this fleet, as
+# `id name status busy labels kind` (tab separated), kind = how the latch treats it:
+#   immediate  name not matching ghr-(light|supabase|ios)-<n>, <n> of 0 or > 6 digits, or custom
+#              labels different from the configured label set for its class
+#   grace      a valid fleet name with the right labels whose <n> is above the configured slot count
+#              (LIGHT_SLOTS / SUPABASE_SLOTS / IOS_SLOTS, ios capped at 1), unless it is listed in
+#              REMOTE_SLOTS (a slot served by another host) or the slot is retiring (see retiring)
+# WHY: a foreign or copied runner in the org can steal jobs meant for the pool. Only the grace shape
+# can be the pool's own runner caught mid-change, so only it waits for a second listing.
 tripwire_rows() {
   local now=${1:-$(date -u +%s)} id name status busy labels class num count want row
   while IFS=$'\t' read -r id name status busy labels; do
     [ -n "$id$name" ] || continue
     row=$(printf '%s\t%s\t%s\t%s\t%s' "$id" "$name" "$status" "$busy" "$labels")
-    ghr_valid_runner_name "$name" || { printf '%s\n' "$row"; continue; }
+    ghr_valid_runner_name "$name" || { printf '%s\timmediate\n' "$row"; continue; }
     class=${name#ghr-}; class=${class%%-*}
     num=${name##*-}
     case $class in
@@ -254,17 +254,17 @@ tripwire_rows() {
     esac
     # >6 digits cannot be a real slot number (and would overflow shell arithmetic)
     if [ "${#num}" -gt 6 ] || [ "$((10#$num))" -lt 1 ]; then
-      printf '%s\n' "$row"; continue
+      printf '%s\timmediate\n' "$row"; continue
     fi
     want=$(expected_labels "$class")
-    [ "$labels" = "$want" ] || { printf '%s\n' "$row"; continue; }
+    [ "$labels" = "$want" ] || { printf '%s\timmediate\n' "$row"; continue; }
     if [ "$((10#$num))" -gt "$count" ]; then
       # beyond the local count: accepted only as a listed REMOTE_SLOTS entry (another host's slot)
       # or as one of this host's own slots still retiring after a scale-down
       case " $(remote_nums "$class" "$count" quiet | tr '\n' ' ')" in
         *" $((10#$num)) "*) continue ;;
       esac
-      retiring "$class" "$((10#$num))" "$now" || printf '%s\n' "$row"
+      retiring "$class" "$((10#$num))" "$now" || printf '%s\tgrace\n' "$row"
     fi
   done
 }
@@ -276,53 +276,76 @@ tripwire_names() { tripwire_rows "$@" | cut -f2; }
 
 iso_utc() { date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ; }
 
-# tripwire_observe NOW < tsv — feed one successful runner listing to the tripwire. A foreign row is a
-# SIGHTING; it latches only when the same runner id was also sighted by the previous successful
-# listing (two consecutive heartbeats). Sightings live in $GHR_HB_ROOT/hb/tripwire_seen
-# (`id name status busy labels first_seen_epoch`), rewritten on every call, so a listing without the
-# runner forgets it. A failed listing never reaches here and so neither confirms nor forgets.
-# Latching creates $GHR_HB_ROOT/tripwire (format: tripwire_write); while it exists, rows confirmed
-# later are appended and nothing is ever rewritten, so the first evidence survives.
-# WHY two sightings: a single sighting latched on the pool's own runner (false positive) and the
-# latch then sat unnoticed for weeks; a real foreign runner stays registered for minutes or more.
+# tsv_field LINE N — field N of a tab-separated LINE, empty fields kept.
+# WHY not `IFS=$'\t' read`: tab is IFS whitespace, so read collapses an empty field (a runner with no
+# labels) and shifts every later field.
+tsv_field() { printf '%s\n' "$1" | cut -f"$2"; }
+
+# tripwire_observe NOW < tsv — feed one successful runner listing to the tripwire (rows and kinds:
+# tripwire_rows). It latches
+#   - at once when any row is of kind `immediate` (a name that is not a fleet name, or wrong labels),
+#   - when foreign rows of kind `grace` are present in this listing AND were in the previous
+#     successful listing, WHATEVER their ids (a runner re-registering under a new id every minute
+#     must not evade it); every row of both listings is recorded.
+# The previous listing's foreign rows live in $GHR_HB_ROOT/hb/tripwire_seen (`id name status busy
+# labels kind first_seen_epoch`), rewritten on every call: a clean listing clears it. A failed listing
+# (gh_list_runners returns non-zero on any page error) never reaches here, so it neither confirms nor
+# clears: an outage between two sightings cannot reset the count, it only delays the latch.
+# Latching creates $GHR_HB_ROOT/tripwire (format: tripwire_write); while it exists, new rows are
+# appended and nothing is ever rewritten, so the first evidence survives.
+# WHY a grace listing at all: a single sighting latched on the pool's own runner (false positive) and
+# the latch then sat unnoticed for weeks; only the grace shape can be such a runner.
 tripwire_observe() {
-  local now=$1 hb="$GHR_HB_ROOT/hb" seen new bad id name status busy labels first confirmed=""
+  local now=$1 hb="$GHR_HB_ROOT/hb" seen prev bad new="" line id name labels kind first
+  local immediate=0 reason=""
   seen="$hb/tripwire_seen"
   mkdir -p "$hb" 2> /dev/null
   bad=$(tripwire_rows "$now")
-  new=""
-  while IFS=$'\t' read -r id name status busy labels; do
-    [ -n "$id$name" ] || continue
-    first=$(awk -F'\t' -v id="$id" '$1 == id && !f { print $6; f = 1 }' "$seen" 2> /dev/null)
-    if [[ "$first" =~ ^[0-9]+$ ]]; then
-      confirmed="$confirmed$(printf '%s\t%s\t%s\t%s\t%s\t%s' "$id" "$name" "$status" "$busy" "$labels" "$first")"$'\n'
-      ghr_log "TRIPWIRE confirmed foreign runner id=$id name=$(printf '%s' "$name" | head -c 100) (second consecutive sighting)"
-    else
-      first=$now
-      ghr_log "TRIPWIRE sighting 1/2 foreign runner id=$id name=$(printf '%s' "$name" | head -c 100) labels=$(printf '%s' "$labels" | head -c 100); latches if seen again next heartbeat"
-    fi
-    new="$new$(printf '%s\t%s\t%s\t%s\t%s\t%s' "$id" "$name" "$status" "$busy" "$labels" "$first")"$'\n'
+  prev=$(cat "$seen" 2> /dev/null || true)
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    id=$(tsv_field "$line" 1); name=$(tsv_field "$line" 2); labels=$(tsv_field "$line" 5)
+    kind=$(tsv_field "$line" 6)
+    first=$(printf '%s\n' "$prev" | awk -F'\t' -v id="$id" '$1 == id && !f { print $7; f = 1 }')
+    [[ "$first" =~ ^[0-9]+$ ]] || first=$now
+    [ "$kind" != immediate ] || immediate=1
+    ghr_log "TRIPWIRE foreign runner ($kind) id=$id name=$(printf '%s' "$name" | head -c 100) labels=$(printf '%s' "$labels" | head -c 100)"
+    new="$new$line"$'\t'"$first"$'\n'
   done <<< "$bad"
   ( umask 077; printf '%s' "$new" > "$seen.tmp.$$" && mv -f "$seen.tmp.$$" "$seen" ) 2> /dev/null \
     || { rm -f "$seen.tmp.$$" 2> /dev/null; ghr_log "WARN cannot write $seen"; }
-  [ -n "$confirmed" ] || return 0
-  tripwire_write "$now" "$confirmed"
+  [ -n "$new" ] || return 0
+  if [ "$immediate" -eq 1 ]; then
+    reason="a non-fleet name or wrong labels"
+  elif [ -n "$prev" ]; then
+    reason="foreign rows in two consecutive listings"
+  else
+    ghr_log "TRIPWIRE grace: latches if any foreign runner is listed again next heartbeat"
+    return 0
+  fi
+  ghr_log "TRIPWIRE latch: $reason"
+  tripwire_write "$now" "$prev"$'\n'"$new"
 }
 
-# tripwire_write NOW CONFIRMED_ROWS — create the latch file, or append rows not yet recorded in it.
-# File lines: a `#` comment, `latched_at=<iso>`, one `row<TAB>id<TAB>name<TAB>status<TAB>busy<TAB>
-# labels<TAB>first_seen=<iso><TAB>confirmed=<iso>` per runner, and `alert=...` lines (tripwire_alert).
+# tripwire_write NOW ROWS — create the latch file, or append rows (`id name status busy labels kind
+# first_seen_epoch`) whose id is not yet recorded in it. File lines: a `#` comment, `latched_at=<iso>`,
+# one `row<TAB>id<TAB>name<TAB>status<TAB>busy<TAB>labels<TAB>kind=<k><TAB>first_seen=<iso><TAB>
+# recorded=<iso>` per runner, and `alert=...` lines (tripwire_alert).
 tripwire_write() {
-  local now=$1 rows=$2 f="$GHR_HB_ROOT/tripwire" out="" id name status busy labels first
-  while IFS=$'\t' read -r id name status busy labels first; do
-    [ -n "$id$name" ] || continue
+  local now=$1 rows=$2 f="$GHR_HB_ROOT/tripwire" out="" ids=" " line id kind first
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    id=$(tsv_field "$line" 1); kind=$(tsv_field "$line" 6); first=$(tsv_field "$line" 7)
+    case "$ids" in *" $id "*) continue ;; esac
+    ids="$ids$id "
     if [ -e "$f" ] && awk -F'\t' -v id="$id" '$1 == "row" && $2 == id { f = 1 } END { exit !f }' "$f" 2> /dev/null; then
       continue
     fi
-    out="$out$(printf 'row\t%s\t%s\t%s\t%s\t%s\tfirst_seen=%s\tconfirmed=%s' "$id" "$name" "$status" "$busy" "$labels" "$(iso_utc "$first")" "$(iso_utc "$now")")"$'\n'
+    [[ "$first" =~ ^[0-9]+$ ]] || first=$now
+    out="$out$(printf 'row\t%s\tkind=%s\tfirst_seen=%s\trecorded=%s' "$(printf '%s' "$line" | cut -f1-5)" "$kind" "$(iso_utc "$first")" "$(iso_utc "$now")")"$'\n'
   done <<< "$rows"
   if [ ! -e "$f" ]; then
-    out="# ghr tripwire: foreign runner(s) seen on two consecutive heartbeats; the pool publishes down until an operator deletes this file"$'\n'"latched_at=$(iso_utc "$now")"$'\n'"$out"
+    out="# ghr tripwire: foreign runner(s) in the org; the pool publishes down until an operator deletes this file"$'\n'"latched_at=$(iso_utc "$now")"$'\n'"$out"
     ghr_log "TRIPWIRE latched: $f"
   fi
   [ -n "$out" ] || return 0
@@ -350,7 +373,10 @@ tripwire_alert() {
     return 0
   fi
   fails=$(grep -c '^alert=failed' "$f" 2> /dev/null)
-  [ "${fails:-0}" -lt "$max" ] || return 0
+  if [ "${fails:-0}" -ge "$max" ]; then
+    ghr_log "ERROR tripwire LATCHED since $(sed -n 's/^latched_at=//p' "$f" | head -1) ($f): alert gave up after $fails failed attempts, nobody is notified; read the file, fix the org, delete it"
+    return 0
+  fi
   if [[ "$cmd" != /* ]] || ! [ -x "$cmd" ]; then
     rc=126
     ghr_log "ERROR ALERT_CMD is not an absolute path to an executable: $cmd"
@@ -383,7 +409,7 @@ tripwire_alert() {
     if [ "$(( ${fails:-0} + 1 ))" -lt "$max" ]; then
       ghr_log "ERROR tripwire alert failed (rc=$rc, attempt $(( ${fails:-0} + 1 ))/$max); retried next heartbeat"
     else
-      ghr_log "ERROR tripwire alert failed (rc=$rc, attempt $max/$max); giving up, nobody is notified"
+      ghr_log "ERROR tripwire alert failed (rc=$rc, attempt $max/$max); giving up, nobody is notified of the latch in $f"
     fi
     printf 'alert=failed %s rc=%s\n' "$(iso_utc "$now")" "$rc" >> "$f" 2> /dev/null
   fi

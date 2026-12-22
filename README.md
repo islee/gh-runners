@@ -78,10 +78,11 @@ a VM, with LAN egress blocked by pf.
    afterwards. Labels and runner group are fixed at mint time and checked against an allow-list.
 2. **Distrust on doubt, and say so.** Any doubt (stale slot, stuck slot, a foreign or out-of-range
    runner in the org) publishes `down`; a router, where one is used, then sends jobs to hosted
-   runners. Pinned jobs do not act on `down`, so a foreign runner is also *alerted*: the same runner
-   id seen on two consecutive heartbeats latches the tripwire file (with the runner's id, status,
-   labels and sighting times) and runs the operator's `ALERT_CMD` once per latch, retrying while it
-   fails. The pool stays `down` until an operator deletes the file. Not covered on the host: a dead
+   runners. Pinned jobs do not act on `down`, so a foreign runner is also *alerted*: a non-fleet
+   name or wrong labels latch the tripwire file at once; a fleet-shaped runner above the slot count
+   (which can be the pool's own runner mid-change) latches when foreign runners are listed on two
+   consecutive heartbeats, whatever their ids. The file records each runner's id, status, labels and
+   times, and the operator's `ALERT_CMD` runs once per latch, retrying while it fails. The pool stays `down` until an operator deletes the file. Not covered on the host: a dead
    host or heartbeat (it cannot report itself; watch the variable's timestamp from elsewhere) and a
    job queued behind a healthy-looking pool (see `slots/README.md`, gotcha 7).
 3. **No secrets on argv.** JIT configs and tokens move through stdin and 0600 files only.
