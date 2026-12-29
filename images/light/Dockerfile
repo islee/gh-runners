@@ -14,8 +14,9 @@
 # NOTE: Playwright system deps are intentionally absent; they belong in a later variant.
 # NOTE: numeric USER (hadolint DL3066); uid 1001 is `runner` in the base image.
 
-# Pinned by digest: a mutable tag would let an upstream push change what runs with the JIT config.
-FROM ghcr.io/actions/actions-runner@sha256:4ffadc0002b2581327e06101fc8c06cd189232baf79fe561fac9caeb76f5e807
+# Pinned by digest (tag 2.339.1 = actions/runner 2.339.1): a mutable tag would let an upstream push
+# change what runs with the JIT config. Bump: HEAD the tag on ghcr.io and copy docker-content-digest.
+FROM ghcr.io/actions/actions-runner@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
 
 # Bump here (see README). NODE_DEFAULT must be one of NODE_SPECS.
 # <version>|<sha256 of node-v<version>-linux-<arch>.tar.xz>, taken from nodejs.org SHASUMS256.txt.asc

@@ -32,7 +32,7 @@ arch_vars() {
   grep -qx 'RUNNER_ARCH=arm64' <<< "$out"
   grep -qx 'CLI_ARCH=arm64' <<< "$out"
   grep -qx 'PY_ARCH=arm64' <<< "$out"
-  grep -qx 'RUNNER_SHA256=628b4a7258487b80c1d3c221095a7ded349f5ae0175fd3dfab708d07428f041b' <<< "$out"
+  grep -qx 'RUNNER_SHA256=e281e58381a03c67a5f4387b0323ac57c879e24872a46e14570b1ef0690f49d0' <<< "$out"
   grep -qx 'CLI_SHA256=d54648dd7f46ab824ba483bf4db712235a58c3242c2ff675ac7732a9b4f21e0f' <<< "$out"
   grep -qx 'NODE_SPECS=20.20.2|73093db209e4e9e09dd7d15a47aeaab1b74833830df03efa5f942a1122c5fa71 22.23.3|a44aeb94849a299b22df10b9e622ec2f605c2183501bc40590705131de7c740f 24.22.0|fef00bb4d36e1c50104a9775a10359beee98f162b4104dd12472c75065c6a143' <<< "$out"
   grep -qx 'DENO_SPECS=2.6.8|09a0a800be639986515540ddae2f2752625ed412f63d36c7152c2a72ee78c2d7 2.9.7|c832298b1ad4422481334855f6003e0f54145762c5a134f20a489511d2f65bbf' <<< "$out"
@@ -73,7 +73,7 @@ arch_vars() {
 }
 
 @test "provision: runner is the pinned release, checksum-verified before extraction" {
-  grep -Eq '^RUNNER_VERSION="\$\{RUNNER_VERSION:-2\.338\.0\}"' "$(IMG provision.sh)"
+  grep -Eq '^RUNNER_VERSION="\$\{RUNNER_VERSION:-2\.339\.1\}"' "$(IMG provision.sh)"
   grep -Eq '^RUNNER_SHA256="\$\{RUNNER_SHA256:-\$DEF_RUNNER_SHA256\}"' "$(IMG provision.sh)"
   grep -q 'actions-runner-linux-${RUNNER_ARCH}-${RUNNER_VERSION}.tar.gz' "$(IMG provision.sh)"
   grep -q 'fetch ".*${tarball}" "$TMP/$tarball" "$RUNNER_SHA256"' "$(IMG provision.sh)"
@@ -246,7 +246,7 @@ case "$*" in
   "delete "*) rm -f "$STATE" ;;
   "shell "*"bash /root/ghr-provision.sh"*)
     # "later steps still run" only if the script on disk is intact
-    if cmp -s "$PROV_IN" "$ORIG_PROVISION"; then printf '%s\n' "${FAKE_PROVISION_OUT-PROVISION-OK 2.338.0 2.107.0}"; else echo "script missing or truncated"; fi
+    if cmp -s "$PROV_IN" "$ORIG_PROVISION"; then printf '%s\n' "${FAKE_PROVISION_OUT-PROVISION-OK 2.339.1 2.107.0}"; else echo "script missing or truncated"; fi
     exit "${FAKE_PROVISION_RC:-0}" ;;
 esac
 exit 0
@@ -261,7 +261,7 @@ bb() { bash "$(BUILD)" "$@" 2> /dev/null; }
   build_shim
   run bb
   [ "$status" -eq 0 ]
-  [ "$output" = "GOLDEN-OK 2.338.0 2.107.0" ]
+  [ "$output" = "GOLDEN-OK 2.339.1 2.107.0" ]
   c=$(grep -n '^create --name ghr-supa-golden' "$LIMA_LOG" | head -1 | cut -d: -f1)
   s=$(grep -n '^start ghr-supa-golden' "$LIMA_LOG" | head -1 | cut -d: -f1)
   p=$(grep -n '^shell ghr-supa-golden -- sudo bash /root/ghr-provision.sh' "$LIMA_LOG" | head -1 | cut -d: -f1)
@@ -296,7 +296,7 @@ bb() { bash "$(BUILD)" "$@" 2> /dev/null; }
   run bash -c "bash '$(BUILD)' < '$W/fifo' 2>/dev/null"
   kill "$writer" 2> /dev/null || true
   [ "$status" -eq 0 ]
-  [ "$output" = "GOLDEN-OK 2.338.0 2.107.0" ]
+  [ "$output" = "GOLDEN-OK 2.339.1 2.107.0" ]
   [ ! -s "$LIMA_SEEN" ]
   # the run step itself had stdin redirected from /dev/null: the shim's read hit EOF immediately
   grep -q '^shell ghr-supa-golden -- sudo bash /root/ghr-provision.sh$' "$LIMA_LOG"

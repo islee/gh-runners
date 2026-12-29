@@ -239,7 +239,7 @@ case "$cmd" in
       *"cloud-init status"*) json "${FAKE_CI_RC:-0}" "" ;;
       *dev/tcp*) json "${FAKE_PROBE_RC:-1}" "" ;;
       *"/run/ghr/jit"*) json "${FAKE_DELIVER_RC:-0}" "" ;;
-      *"PROVISION-OK"*) json 0 "${FAKE_PROVISION_OUT-PROVISION-OK 2.338.0 2.107.0}\\n" ;;
+      *"PROVISION-OK"*) json 0 "${FAKE_PROVISION_OUT-PROVISION-OK 2.339.1 2.107.0}\\n" ;;
       *"cat /var/lib/ghr-provision.rc"*) json 0 "${FAKE_PROVISION_RC:-0}\\n" ;;
       *"tail -n 40"*) json 0 "provision log tail\\n" ;;
       *"systemctl start"*)

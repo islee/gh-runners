@@ -40,7 +40,7 @@ line_of() { grep -n -F -e "$1" "$QM_LOG" | head -1 | cut -d: -f1; }
 @test "happy path: stdout is exactly the GOLDEN-OK line; create -> import -> resize -> start -> agent -> provision -> shutdown -> template" {
   run bb
   [ "$status" -eq 0 ]
-  [ "$output" = "GOLDEN-OK 2.338.0 2.107.0" ]
+  [ "$output" = "GOLDEN-OK 2.339.1 2.107.0" ]
   c=$(line_of 'create 300 --name ghr-supa-golden')
   i=$(line_of 'set 300 --scsi0 local-lvm:0,import-from=')
   r=$(line_of 'resize 300 scsi0 40G')
