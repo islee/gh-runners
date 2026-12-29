@@ -42,7 +42,8 @@ CFG
   export GHR_CONFIG="$W/slots.env"
 
   # curl shim: logs argv + request body, answers from $FAKE_ROUTES/<METHOD><path with / -> _>.
-  # Route file: first line = HTTP status, rest = body. Unrouted requests get 404 `{}`.
+  # Route file: first line = HTTP status, rest = body. Unrouted requests get 404 `{}`. A route set
+  # with route_q for one query pair (e.g. status=pending) wins over the plain route for that pair.
   cat > "$FAKE_BIN/curl" <<'SHIM'
 #!/bin/bash
 printf '%s\n' "$@" >> "$CURL_ARGV_LOG"
@@ -58,9 +59,15 @@ while [ $# -gt 0 ]; do
   esac
 done
 path=${url#*://}; path=/${path#*/}; path=${path%%\?*}
+query=""; case "$url" in *\?*) query=${url#*\?} ;; esac
 echo "CALL $method $path" >> "$CURL_LOG"
 [ -n "$data" ] && echo "BODY $(cat "$data")" >> "$CURL_LOG"
 route="$FAKE_ROUTES/$method$(printf '%s' "$path" | tr '/' '_')"
+set -f
+for pair in $(printf '%s' "$query" | tr '&' ' '); do
+  [ -f "$route@$pair" ] && { route="$route@$pair"; break; }
+done
+set +f
 if [ -f "$route" ]; then
   head -1 "$route" | tr -d '\n' > "$FAKE_ROUTES/.code"
   tail -n +2 "$route" > "$out"
@@ -78,6 +85,14 @@ route() {
   local f
   f="$FAKE_ROUTES/$1$(printf '%s' "$2" | tr '/' '_')"
   printf '%s\n%s\n' "$3" "$4" > "$f"
+}
+
+# route_q METHOD PATH QUERY_PAIR STATUS BODY — like route, but only for requests whose query string
+# carries QUERY_PAIR (one `key=value`); other requests to PATH still get the plain route.
+route_q() {
+  local f
+  f="$FAKE_ROUTES/$1$(printf '%s' "$2" | tr '/' '_')@$3"
+  printf '%s\n%s\n' "$4" "$5" > "$f"
 }
 
 # route_token — canned installation-token responses for both Apps used in the config.

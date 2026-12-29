@@ -24,8 +24,8 @@
 # a macOS VM needs 1-2 min to boot before its runner is online, plus the 60 s heartbeat marks. The ios states dormant,
 # waiting-capacity and yielded are healthy.)
 # ios demand probe: the ONE place that reads the job queue. With IOS_DEMAND_REPOS set (and
-# IOS_SLOTS=1) each run looks at the queued + in_progress runs (triggered by one of IOS_DEMAND_EVENTS,
-# default workflow_dispatch) of those repos for a queued job whose
+# IOS_SLOTS=1) each run looks at the queued + in_progress + pending runs (triggered by one of
+# IOS_DEMAND_EVENTS, default workflow_dispatch) of those repos for a queued job whose
 # labels equal IOS_LABELS and writes `<epoch> <count>` to $GHR_DEMAND_DIR/ios (removed when none).
 # The ios slot loop (slot-loop.sh) wakes on that file; it never feeds the published state. Needs the
 # State App's repo permission "Actions: read". An API failure leaves the file untouched (it ages
@@ -628,21 +628,26 @@ probe_time_left() { [ "$(date -u +%s)" -lt "${PROBE_DEADLINE:-0}" ]; }
 
 # ios_repo_demand REPO WANT — print the number of queued ios jobs in REPO. Returns 1 on any API or
 # parse failure (the caller then leaves the demand file alone).
-# NOTE: a run whose earlier jobs are running is `in_progress` while its ios job is still `queued`,
-# so both run statuses are scanned; the jobs list is the per-run truth.
+# NOTE: the run status does not say whether the ios job is queued, so three run statuses are scanned
+# and the jobs list is the per-run truth:
+#   in_progress  earlier jobs of the run are running while its ios job is `queued`.
+#   pending      a run with a workflow-level `concurrency` group. While it waits for the group it has
+#                no jobs yet, so it counts 0 (no wake for nothing). When the group frees, its job is
+#                created `queued` but the run can stay `pending` for many minutes: before this status
+#                was listed, such a job was never seen and waited until it was cancelled.
 ios_repo_demand() {
   local repo=$1 want=$2 ev st page id ids="" total=0 jobs c
   # NOTE: the run lists are filtered by trigger event (IOS_DEMAND_EVENTS) to keep them short: ios
   # workflows are dispatch- or label-triggered, so an ios job from any other event never wakes the slot.
-  # Each event costs 2 list calls per repo per heartbeat.
+  # Each event costs 3 list calls per repo per heartbeat, plus one jobs call per distinct run listed.
   for ev in ${IOS_DEMAND_EVENTS:-workflow_dispatch}; do
-    for st in queued in_progress; do
+    for st in queued in_progress pending; do
       probe_time_left || return 1
       page=$(gh_api GET "/repos/${repo}/actions/runs?status=${st}&event=${ev}&per_page=20") || return 1
       ids="$ids $(printf '%s' "$page" | run_ids_from_json)" || return 1
     done
   done
-  # a run can move between the two listings; count it once
+  # a run can move between the listings; count it once
   for id in $(printf '%s\n' $ids | sort -u); do
     probe_time_left || return 1
     jobs=$(gh_api GET "/repos/${repo}/actions/runs/${id}/jobs?filter=latest&per_page=100") || return 1
