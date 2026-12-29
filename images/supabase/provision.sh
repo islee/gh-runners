@@ -38,7 +38,7 @@ export DEBIAN_FRONTEND=noninteractive
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
-RUNNER_VERSION="${RUNNER_VERSION:-2.338.0}"
+RUNNER_VERSION="${RUNNER_VERSION:-2.339.1}"
 CLI_VERSION="${CLI_VERSION:-2.107.0}"
 NODE_DEFAULT="${NODE_DEFAULT:-22.23.3}"
 
@@ -57,7 +57,7 @@ case "$(uname -m)" in
     RUNNER_ARCH=arm64      # actions/runner tarball suffix
     CLI_ARCH=arm64         # supabase CLI tarball suffix
     PY_ARCH=arm64          # actions/python-versions tarball suffix
-    DEF_RUNNER_SHA256=628b4a7258487b80c1d3c221095a7ded349f5ae0175fd3dfab708d07428f041b
+    DEF_RUNNER_SHA256=e281e58381a03c67a5f4387b0323ac57c879e24872a46e14570b1ef0690f49d0
     DEF_CLI_SHA256=d54648dd7f46ab824ba483bf4db712235a58c3242c2ff675ac7732a9b4f21e0f
     # <version>|<sha256 of node-v<version>-linux-arm64.tar.xz>
     DEF_NODE_SPECS="20.20.2|73093db209e4e9e09dd7d15a47aeaab1b74833830df03efa5f942a1122c5fa71 22.23.3|a44aeb94849a299b22df10b9e622ec2f605c2183501bc40590705131de7c740f 24.22.0|fef00bb4d36e1c50104a9775a10359beee98f162b4104dd12472c75065c6a143"
@@ -73,7 +73,7 @@ case "$(uname -m)" in
     RUNNER_ARCH=x64
     CLI_ARCH=amd64
     PY_ARCH=x64
-    DEF_RUNNER_SHA256=af4b794c1bc41d73d40535e3fe092a39f9679cd8d965954c2aca25a05ca41d32
+    DEF_RUNNER_SHA256=54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f
     DEF_CLI_SHA256=ea233b337be698cee5bbca0795ee3e63b9dd154948c515c03cb72f191b3d103c
     # <version>|<sha256 of node-v<version>-linux-x64.tar.xz>
     DEF_NODE_SPECS="20.20.2|df770b2a6f130ed8627c9782c988fda9669fa23898329a61a871e32f965e007d 22.23.3|df450af89261115ef9f9e3830c3eeb2cc9213b63c720b1af623cb5dcbe2e02de 24.22.0|cc2f601cee82d9a5a233302fe307abc600727035fd7d2c3a3571755989e95008"
