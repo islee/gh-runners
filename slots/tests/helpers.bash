@@ -63,9 +63,11 @@ query=""; case "$url" in *\?*) query=${url#*\?} ;; esac
 echo "CALL $method $path" >> "$CURL_LOG"
 [ -n "$data" ] && echo "BODY $(cat "$data")" >> "$CURL_LOG"
 route="$FAKE_ROUTES/$method$(printf '%s' "$path" | tr '/' '_')"
+set -f
 for pair in $(printf '%s' "$query" | tr '&' ' '); do
   [ -f "$route@$pair" ] && { route="$route@$pair"; break; }
 done
+set +f
 if [ -f "$route" ]; then
   head -1 "$route" | tr -d '\n' > "$FAKE_ROUTES/.code"
   tail -n +2 "$route" > "$out"

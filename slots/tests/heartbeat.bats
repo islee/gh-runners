@@ -732,10 +732,14 @@ pending_setup() {
   route GET /repos/test-org/repo-a/actions/runs/201/jobs 200 '{"total_count":0,"jobs":[]}'
   probe_ios_demand 88
   [ ! -e "$GHR_DEMAND_DIR/ios" ]
-  # and a pending run whose job exists but is not queued yet (waiting/pending) does not either
+  # and a pending run whose job exists but is not queued yet (waiting/pending) does not either; the
+  # file is re-created so a failed probe (which leaves it alone) cannot pass for "counted 0"
+  echo "1 1" > "$GHR_DEMAND_DIR/ios"
   route GET /repos/test-org/repo-a/actions/runs/201/jobs 200 "{\"jobs\":[$(queued_job 9 pending '["ghr-ios"]'),$(queued_job 10 waiting '["ghr-ios"]')]}"
   probe_ios_demand 89
   [ ! -e "$GHR_DEMAND_DIR/ios" ]
+  # the pending run was listed and its jobs read both times: the per-job filter is what said no
+  [ "$(grep -c 'CALL GET /repos/test-org/repo-a/actions/runs/201/jobs' "$CURL_LOG")" -eq 2 ]
 }
 
 @test "demand probe: route_q shim control -- without the pending listing the queued job is not seen" {
