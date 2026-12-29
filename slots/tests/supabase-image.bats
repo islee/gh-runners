@@ -48,7 +48,7 @@ arch_vars() {
   grep -qx 'RUNNER_ARCH=x64' <<< "$out"
   grep -qx 'CLI_ARCH=amd64' <<< "$out"
   grep -qx 'PY_ARCH=x64' <<< "$out"
-  grep -Eqx 'RUNNER_SHA256=[0-9a-f]{64}' <<< "$out"
+  grep -qx 'RUNNER_SHA256=54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f' <<< "$out"
   grep -Eqx 'CLI_SHA256=[0-9a-f]{64}' <<< "$out"
   grep -Eqx 'NODE_SPECS=20\.20\.2\|[0-9a-f]{64} 22\.23\.3\|[0-9a-f]{64} 24\.22\.0\|[0-9a-f]{64}' <<< "$out"
   grep -Eqx 'DENO_SPECS=2\.6\.8\|[0-9a-f]{64} 2\.9\.7\|[0-9a-f]{64}' <<< "$out"
