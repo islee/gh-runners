@@ -225,10 +225,13 @@ printf 'url = "%s"\n' "$(cat /var/db/_ghrstate/alert-webhook-url)" \
    STOPPED golden (`images/build-ios.sh`), booted headless by a background `tart run`, reached only
    through the Tart guest agent (`tart exec`, as the guest's `admin`; sshd is off in the golden). The
    slot is DORMANT (no runner, no VM) until a job labelled `IOS_LABELS` is queued in one of
-   `IOS_DEMAND_REPOS`: the heartbeat probes `actions/runs?status=queued|in_progress` (+ each run's
-   jobs) every minute and writes `demand/ios`; a JIT runner registered on demand is assigned the
-   already-queued job. Probe cost is 2 + (distinct queued/in-progress runs) API calls per repo per
-   minute, so list only repos that really use the label. An API failure leaves the file alone (it
+   `IOS_DEMAND_REPOS`: the heartbeat probes `actions/runs?status=queued|in_progress|pending` (+ each
+   run's jobs) every minute and writes `demand/ios`; a JIT runner registered on demand is assigned the
+   already-queued job. `pending` matters for a workflow with a `concurrency` group: once the group
+   frees, its job is `queued` while the run itself can stay `pending` for many minutes. A run still
+   waiting for its group has no jobs yet and does not wake the slot. Probe cost is 3 list calls per
+   event in `IOS_DEMAND_EVENTS` + one jobs call per distinct listed run, per repo per minute, so list
+   only repos that really use the label. An API failure leaves the file alone (it
    ages out after `DEMAND_FRESH_SECS`, 150 s) and never changes the published state.
 22. Why the supabase slots yield: a macOS VM needs 8 GiB, so with the light VM (8) and 4 GiB per
    supabase VM it fits only while at most `IOS_SUPA_KEEP` (default 1) supabase VMs exist. Order, as

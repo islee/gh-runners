@@ -664,15 +664,16 @@ probe_setup() {
 }
 queued_job() { printf '{"id":%s,"status":"%s","labels":%s}' "$1" "$2" "$3"; }
 
-@test "demand probe: a queued ghr-ios job writes '<epoch> <count>'; both run listings are scanned; a run seen twice counts once" {
+@test "demand probe: a queued ghr-ios job writes '<epoch> <count>'; all three run listings are scanned; a run seen twice counts once" {
   probe_setup
   route GET /repos/test-org/repo-a/actions/runs/101/jobs 200 "{\"jobs\":[$(queued_job 1 completed '["ghr-light"]'),$(queued_job 2 queued '["ghr-ios"]')]}"
   route GET /repos/test-org/repo-a/actions/runs/102/jobs 200 "{\"jobs\":[$(queued_job 3 queued '["GHR-IOS"]')]}"
   probe_ios_demand 1234567
   [ "$(cat "$GHR_DEMAND_DIR/ios")" = "1234567 2" ]
-  [ "$(grep -c 'CALL GET /repos/test-org/repo-a/actions/runs$' "$CURL_LOG")" -eq 2 ]
+  [ "$(grep -c 'CALL GET /repos/test-org/repo-a/actions/runs$' "$CURL_LOG")" -eq 3 ]
   grep -q 'status=queued' "$CURL_ARGV_LOG"
   grep -q 'status=in_progress' "$CURL_ARGV_LOG"
+  grep -q 'status=pending' "$CURL_ARGV_LOG"
   [ "$(grep -c 'CALL GET /repos/test-org/repo-a/actions/runs/101/jobs' "$CURL_LOG")" -eq 1 ]
   grep -q 'filter=latest' "$CURL_ARGV_LOG"
   # world-readable (the controller account reads it), no leftover tmp
@@ -694,18 +695,56 @@ queued_job() { printf '{"id":%s,"status":"%s","labels":%s}' "$1" "$2" "$3"; }
   route GET /repos/test-org/repo-a/actions/runs/102/jobs 200 '{"jobs":[]}'
   probe_ios_demand 55
   [ "$(cat "$GHR_DEMAND_DIR/ios")" = "55 2" ]
-  [ "$(grep -c 'event=workflow_dispatch' "$CURL_ARGV_LOG")" -eq 2 ]
+  [ "$(grep -c 'event=workflow_dispatch' "$CURL_ARGV_LOG")" -eq 3 ]
 }
 
-@test "demand probe: IOS_DEMAND_EVENTS lists every event (comma or space) -- 2 list calls each, runs counted once" {
+@test "demand probe: IOS_DEMAND_EVENTS lists every event (comma or space) -- 3 list calls each, runs counted once" {
   probe_setup
   IOS_DEMAND_EVENTS="workflow_dispatch,pull_request"
   route GET /repos/test-org/repo-a/actions/runs/101/jobs 200 "{\"jobs\":[$(queued_job 1 queued '["ghr-ios"]')]}"
   route GET /repos/test-org/repo-a/actions/runs/102/jobs 200 '{"jobs":[]}'
   probe_ios_demand 77
   [ "$(cat "$GHR_DEMAND_DIR/ios")" = "77 1" ]
-  [ "$(grep -c 'event=workflow_dispatch' "$CURL_ARGV_LOG")" -eq 2 ]
-  [ "$(grep -c 'event=pull_request' "$CURL_ARGV_LOG")" -eq 2 ]
+  [ "$(grep -c 'event=workflow_dispatch' "$CURL_ARGV_LOG")" -eq 3 ]
+  [ "$(grep -c 'event=pull_request' "$CURL_ARGV_LOG")" -eq 3 ]
+}
+
+# A run with a workflow-level `concurrency` group is listed only as `pending`, both while it waits
+# for the group (it has no jobs yet) and after the group frees (its job is `queued`, the run stays
+# `pending`). The queued/in_progress listings are empty in both cases.
+pending_setup() {
+  probe_setup
+  route GET /repos/test-org/repo-a/actions/runs 200 '{"workflow_runs":[]}'
+  route_q GET /repos/test-org/repo-a/actions/runs status=pending 200 '{"workflow_runs":[{"id":201}]}'
+}
+
+@test "demand probe: a PENDING run whose ios job is queued (concurrency group freed) wakes the slot" {
+  pending_setup
+  route GET /repos/test-org/repo-a/actions/runs/201/jobs 200 "{\"jobs\":[$(queued_job 9 queued '["ghr-ios"]')]}"
+  probe_ios_demand 88
+  [ "$(cat "$GHR_DEMAND_DIR/ios")" = "88 1" ]
+  [ "$(grep -c 'CALL GET /repos/test-org/repo-a/actions/runs/201/jobs' "$CURL_LOG")" -eq 1 ]
+}
+
+@test "demand probe: a PENDING run still waiting for its concurrency group (no jobs yet) does not wake the slot" {
+  pending_setup
+  echo "1 1" > "$GHR_DEMAND_DIR/ios"
+  route GET /repos/test-org/repo-a/actions/runs/201/jobs 200 '{"total_count":0,"jobs":[]}'
+  probe_ios_demand 88
+  [ ! -e "$GHR_DEMAND_DIR/ios" ]
+  # and a pending run whose job exists but is not queued yet (waiting/pending) does not either
+  route GET /repos/test-org/repo-a/actions/runs/201/jobs 200 "{\"jobs\":[$(queued_job 9 pending '["ghr-ios"]'),$(queued_job 10 waiting '["ghr-ios"]')]}"
+  probe_ios_demand 89
+  [ ! -e "$GHR_DEMAND_DIR/ios" ]
+}
+
+@test "demand probe: route_q shim control -- without the pending listing the queued job is not seen" {
+  pending_setup
+  rm -f "$FAKE_ROUTES"/GET_repos_test-org_repo-a_actions_runs@status=pending
+  route GET /repos/test-org/repo-a/actions/runs/201/jobs 200 "{\"jobs\":[$(queued_job 9 queued '["ghr-ios"]')]}"
+  probe_ios_demand 88
+  [ ! -e "$GHR_DEMAND_DIR/ios" ]
+  refute grep -q 'CALL GET /repos/test-org/repo-a/actions/runs/201/jobs' "$CURL_LOG"
 }
 
 @test "demand probe: an invalid IOS_DEMAND_EVENTS entry is an ERROR and nothing is queried or written" {
