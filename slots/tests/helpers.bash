@@ -118,7 +118,7 @@ refute() { if "$@"; then return 1; fi; }
 # limactl call swallowed the caller's stdin. Knobs (env): FAKE_POOL_STATUS (light pool VM),
 # FAKE_GOLDEN_STATUS (default Stopped), FAKE_VM_STATUS (per-job VM, default absent), FAKE_PROBE_RC (the LAN
 # probes only; the preflight control, a connect to github.com:443, answers FAKE_CONTROL_RC, default 0, and fails
-# FAKE_CONTROL_FAIL_RC (default 1) for its first FAKE_CONTROL_FAILS calls),
+# FAKE_CONTROL_FAIL_RC (default 1) for its first FAKE_CONTROL_FAILS calls; each call first sleeps FAKE_CONTROL_SLEEP s),
 # FAKE_RUN_RC, FAKE_RUN_SLEEP, FAKE_CLONE_RC, FAKE_CLONE_SLEEP, FAKE_START_RC, FAKE_STOP_RC/_SLEEP,
 # FAKE_DELETE_RC, FAKE_DELETE_PERSIST (delete "succeeds" but the VM stays listed), FAKE_ALL_VMS (names
 # returned by `list --format {{.Name}}`). Every call also appends its environment to $LIMA_ENV.
@@ -158,6 +158,7 @@ case "$*" in
   *dev/tcp/github.com/443*)
     # the preflight CONTROL (a public host); FAKE_PROBE_RC acts on the LAN probes only
     n=$(cat "$VMSTATE/.control" 2> /dev/null || echo 0); echo $((n + 1)) > "$VMSTATE/.control"
+    sleep "${FAKE_CONTROL_SLEEP:-0}"
     [ "$n" -ge "${FAKE_CONTROL_FAILS:-0}" ] || exit "${FAKE_CONTROL_FAIL_RC:-1}"
     exit "${FAKE_CONTROL_RC:-0}" ;;
   *dev/tcp*) exit "${FAKE_PROBE_RC:-1}" ;;

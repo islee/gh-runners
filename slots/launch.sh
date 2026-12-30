@@ -78,8 +78,8 @@ SUPA_DESTROY_TIMEOUT="${SUPA_DESTROY_TIMEOUT:-120}"
 # 6 h = GitHub's maximum job time; anything longer is a wedge.
 JOB_TIMEOUT_SECS="${JOB_TIMEOUT_SECS:-21600}"
 # Preflight control (see launch_preflight): no new attempt starts later than PREFLIGHT_NET_WAIT s after
-# the first, PREFLIGHT_NET_PAUSE s apart. 20 s keeps a refused slot inside the 2 x 60 s heartbeats that
-# publish the pool as down. Overridable in the repo copy only (tests); the installed copy unsets both.
+# the first, PREFLIGHT_NET_PAUSE s apart. 20 s bounds how long a slot that is only waiting for its guest network
+# stays offline before it is refused or starts. Overridable in the repo copy only (tests); the installed copy unsets both.
 PREFLIGHT_NET_WAIT="${PREFLIGHT_NET_WAIT:-20}"
 PREFLIGHT_NET_PAUSE="${PREFLIGHT_NET_PAUSE:-2}"
 
@@ -188,7 +188,8 @@ launch_preflight() {
   local inst=${1:-$POOL_INSTANCE} tr=${2:-lima} targets probe rc t0 control=github.com:443
   case $tr in tart) targets=${IOS_LAN_PROBES:-} ;; *) targets=${LAN_PROBE:-} ;; esac
   ghr_valid_probe_list "$targets" || { ghr_log "preflight: probe target(s) unset/invalid, refusing"; return 3; }
-  [[ "${PREFLIGHT_NET_WAIT:-}" =~ ^[0-9]{1,4}$ ]] && [[ "${PREFLIGHT_NET_PAUSE:-}" =~ ^[0-9]{1,4}$ ]] \
+  # No leading zero: bash arithmetic would read 08 as a bad octal and abort instead of refusing.
+  [[ "${PREFLIGHT_NET_WAIT:-}" =~ ^(0|[1-9][0-9]{0,3})$ ]] && [[ "${PREFLIGHT_NET_PAUSE:-}" =~ ^(0|[1-9][0-9]{0,3})$ ]] \
     || { ghr_log "preflight: PREFLIGHT_NET_WAIT/PREFLIGHT_NET_PAUSE must be whole seconds, refusing"; return 3; }
   "preflight_ready_$tr" "$inst" || { ghr_log "preflight: guest shell unusable, refusing"; return 3; }
   t0=$SECONDS
@@ -575,6 +576,8 @@ main() {
   fi
   "$(sibling pool)" ensure || exit 1
   launch_preflight || exit $?
+  # CRITICAL: a signal that landed during the preflight (the control wait included) must stop the job before it starts.
+  [ "$SIGNALLED" -eq 0 ] || exit 143
   launch_run "$cname" "$jit"
   exit $?
 }

@@ -173,6 +173,7 @@ line_of() { grep -n -F -e "$1" "$TART_LOG" | head -1 | cut -d: -f1; }
 
 @test "preflight fails closed on an uninterpretable probe (127, 255) and on a missing LAN_PROBE" {
   for rc in 127 255 2; do
+    : > "$TART_LOG"
     FAKE_PROBE_RC=$rc run launch ios 1
     [ "$status" -eq 3 ]
     grep -q 'GHR_NC_RC=\$? _ 192.0.2.1 443' "$TART_LOG"
@@ -276,7 +277,7 @@ WRAP
 }
 
 @test "control: PREFLIGHT_NET_WAIT / PREFLIGHT_NET_PAUSE that are not whole numbers are a refusal (3), VM deleted" {
-  for bad in "abc" "-1" "1.5" "1;id"; do
+  for bad in "abc" "-1" "1.5" "1;id" "08" "010"; do
     : > "$TART_LOG"
     PREFLIGHT_NET_WAIT="$bad" run launch ios 1
     [ "$status" -eq 3 ]

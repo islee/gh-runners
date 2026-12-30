@@ -190,7 +190,7 @@ launch() { printf '%s\n' "$JIT_BLOB" | bash "$SLOTS_DIR/launch.sh" "$@"; }
 }
 
 @test "control: PREFLIGHT_NET_WAIT / PREFLIGHT_NET_PAUSE that are not whole numbers are a refusal (3), not an arithmetic error" {
-  for bad in "abc" "-1" "1.5" "1;id" '$(id)' " "; do
+  for bad in "abc" "-1" "1.5" "1;id" '$(id)' " " "08" "010"; do
     : > "$LIMA_LOG"
     PREFLIGHT_NET_WAIT="$bad" run launch light 1
     [ "$status" -eq 3 ]
@@ -214,6 +214,19 @@ launch() { printf '%s\n' "$JIT_BLOB" | bash "$SLOTS_DIR/launch.sh" "$@"; }
   refute grep -q 'docker run' "$LIMA_LOG"
   [ "$(grep -c 'dev/tcp/github.com/443' "$LIMA_LOG")" -le 2 ]
   grep -q 'signalled while waiting' "$W/sig.out"
+}
+
+@test "control: a signal during an attempt that then succeeds still starts no job (143)" {
+  rm -f "$VMSTATE/.control"
+  PREFLIGHT_NET_WAIT=30 PREFLIGHT_NET_PAUSE=1 FAKE_CONTROL_FAILS=1 FAKE_CONTROL_SLEEP=2 bash "$SLOTS_DIR/launch.sh" light 1 <<< "$JIT_BLOB" > "$W/sig2.out" 2>&1 3>&- &
+  pid=$!
+  for _ in $(seq 1 100); do [ "$(grep -c 'dev/tcp/github.com/443' "$LIMA_LOG")" -ge 2 ] && break; sleep 0.1; done
+  kill -TERM "$pid"
+  rc=0
+  wait "$pid" || rc=$?
+  [ "$rc" -eq 143 ]
+  [ "$(grep -c 'dev/tcp/github.com/443' "$LIMA_LOG")" -eq 2 ]
+  refute grep -q 'docker run' "$LIMA_LOG"
 }
 
 @test "job timeout -> exit 124 and the container is force-removed" {
