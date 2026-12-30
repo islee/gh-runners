@@ -173,8 +173,10 @@ line_of() { grep -n -F -e "$1" "$TART_LOG" | head -1 | cut -d: -f1; }
 
 @test "preflight fails closed on an uninterpretable probe (127, 255) and on a missing LAN_PROBE" {
   for rc in 127 255 2; do
+    : > "$TART_LOG"
     FAKE_PROBE_RC=$rc run launch ios 1
     [ "$status" -eq 3 ]
+    grep -q 'GHR_NC_RC=\$? _ 192.0.2.1 443' "$TART_LOG"
   done
   : > "$TART_LOG"
   sed -i.bak 's#^LAN_PROBE=.*#LAN_PROBE=#' "$W/slots.env"
@@ -209,6 +211,98 @@ WRAP
   [ "$status" -eq 3 ]
   refute grep -q 'run.sh' "$TART_LOG"
   grep -q '^delete ghr-ios-1' "$TART_LOG"
+  grep -q 'GHR_NC_RC=\$? _ 192.0.2.1 443' "$TART_LOG"
+}
+
+# ── preflight control: the guest must first prove it has a network ────────────────
+
+@test "control: a guest that never reaches the public host is refused (3), no runner, VM deleted, its own log line, no LAN probe" {
+  PREFLIGHT_NET_WAIT=1 PREFLIGHT_NET_PAUSE=1 FAKE_CONTROL_RC=1 run launch ios 1
+  [ "$status" -eq 3 ]
+  refute grep -q 'run.sh' "$TART_LOG"
+  grep -q '^delete ghr-ios-1' "$TART_LOG"
+  [ ! -e "$TARTSTATE/vms/ghr-ios-1" ]
+  [[ "$output" == *"control github.com:443 not reached"* ]]
+  [[ "$output" == *"no usable network"* ]]
+  [[ "$output" != *"CAN reach"* ]]
+  grep -q 'GHR_NC_RC=\$? _ github.com 443' "$TART_LOG"
+  refute grep -q -F 'GHR_NC_RC=$? _ 192.0.2.1 443' "$TART_LOG"
+}
+
+@test "control: only result 0 passes it (1 blocked, 127/255/2 uninterpretable, a failing tart exec itself all refuse)" {
+  for rc in 1 2 127 255; do
+    : > "$TART_LOG"
+    PREFLIGHT_NET_WAIT=0 PREFLIGHT_NET_PAUSE=1 FAKE_CONTROL_RC=$rc run launch ios 1
+    [ "$status" -eq 3 ]
+    refute grep -q 'run.sh' "$TART_LOG"
+    refute grep -q -F 'GHR_NC_RC=$? _ 192.0.2.1 443' "$TART_LOG"
+  done
+  : > "$TART_LOG"
+  PREFLIGHT_NET_WAIT=0 PREFLIGHT_NET_PAUSE=1 FAKE_CONTROL_EXEC_RC=1 run launch ios 1
+  [ "$status" -eq 3 ]
+  refute grep -q 'run.sh' "$TART_LOG"
+  grep -q '^delete ghr-ios-1' "$TART_LOG"
+}
+
+@test "control: retried while the guest network comes up; a late success starts the job" {
+  PREFLIGHT_NET_WAIT=10 PREFLIGHT_NET_PAUSE=1 FAKE_CONTROL_FAILS=2 run launch ios 1
+  [ "$status" -eq 0 ]
+  [ "$(grep -c -F 'GHR_NC_RC=$? _ github.com 443' "$TART_LOG")" -eq 3 ]
+  grep -q -F 'GHR_NC_RC=$? _ 192.0.2.1 443' "$TART_LOG"
+  [ "$(cat "$TART_STDIN")" = "$JIT_BLOB" ]
+}
+
+@test "control: with a working network the LAN verdict is unchanged (reachable -> 3 with the CAN reach line, blocked -> 0)" {
+  FAKE_PROBE_RC=0 run launch ios 1
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"guest CAN reach 192.0.2.1:443"* ]]
+  [[ "$output" != *"no usable network"* ]]
+  refute grep -q 'run.sh' "$TART_LOG"
+  grep -q '^delete ghr-ios-1' "$TART_LOG"
+  FAKE_PROBE_RC=1 run launch ios 1
+  [ "$status" -eq 0 ]
+}
+
+@test "control: runs in the same VM as the LAN probes, once, before them" {
+  run launch ios 1
+  [ "$status" -eq 0 ]
+  c=$(line_of 'GHR_NC_RC=$? _ github.com 443')
+  p=$(line_of 'GHR_NC_RC=$? _ 192.0.2.1 443')
+  p2=$(line_of 'GHR_NC_RC=$? _ 192.168.64.1 22')
+  a=$(line_of 'exec ghr-ios-1 /usr/bin/true')
+  [ -n "$c" ] && [ "$a" -lt "$c" ] && [ "$c" -lt "$p" ] && [ "$p" -lt "$p2" ]
+  [ "$(grep -c -F 'GHR_NC_RC=$? _ github.com 443' "$TART_LOG")" -eq 1 ]
+  grep -q '^exec ghr-ios-1 /bin/sh -c .*GHR_NC_RC.* _ github.com 443$' "$TART_LOG"
+  grep -q '^exec ghr-ios-1 /bin/sh -c .*GHR_NC_RC.* _ 192.0.2.1 443$' "$TART_LOG"
+}
+
+@test "control: PREFLIGHT_NET_WAIT / PREFLIGHT_NET_PAUSE that are not whole numbers are a refusal (3), VM deleted" {
+  for bad in "abc" "-1" "1.5" "1;id" "08" "010"; do
+    : > "$TART_LOG"
+    PREFLIGHT_NET_WAIT="$bad" run launch ios 1
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"must be whole seconds"* ]]
+    [[ "$output" != *"syntax error"* ]]
+    grep -q '^delete ghr-ios-1' "$TART_LOG"
+    refute grep -q -e 'GHR_NC_RC' -e 'run.sh' "$TART_LOG"
+    PREFLIGHT_NET_PAUSE="$bad" run launch ios 1
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"must be whole seconds"* ]]
+  done
+}
+
+@test "control: a signal during the wait ends it before the next attempt; no runner, VM deleted (143)" {
+  PREFLIGHT_NET_WAIT=30 PREFLIGHT_NET_PAUSE=1 FAKE_CONTROL_RC=1 bash "$SLOTS_DIR/launch.sh" ios 1 <<< "$JIT_BLOB" > "$W/sig.out" 2>&1 3>&- &
+  pid=$!
+  for _ in $(seq 1 100); do grep -q -F 'GHR_NC_RC=$? _ github.com 443' "$TART_LOG" && break; sleep 0.1; done
+  kill -TERM "$pid"
+  rc=0
+  wait "$pid" || rc=$?
+  [ "$rc" -eq 143 ]
+  refute grep -q 'run.sh' "$TART_LOG"
+  grep -q '^delete ghr-ios-1' "$TART_LOG"
+  [ ! -e "$TARTSTATE/vms/ghr-ios-1" ]
+  grep -q 'signalled while waiting' "$W/sig.out"
 }
 
 @test "runner starts in a LOGIN shell (bash -lc) with the runner dir as an argument" {
@@ -418,9 +512,9 @@ WRAP
 @test "installed copy ignores IOS_*/TART* settings from the environment" {
   sed 's/^GHR_INSTALLED=0/GHR_INSTALLED=1/' "$SLOTS_DIR/launch.sh" > "$W/installed-launch"
   sed -n '1,/^set -uo pipefail/p' "$W/installed-launch" | sed '$d' > "$W/preamble.sh"
-  echo 'echo "[${TART-unset}][${TART_HOME-unset}][${IOS_SLOTS-unset}][${IOS_GOLDEN-unset}][${IOS_MEM_MB-unset}][${IOS_CPUS-unset}][${IOS_RUNNER_DIR-unset}][${IOS_BOOT_TIMEOUT-unset}][${IOS_STOP_TIMEOUT-unset}][${IOS_LABELS-unset}][${IOS_LAN_PROBES-unset}][${IOS_KEYCHAIN-unset}][${IOS_KEYCHAIN_PASS-unset}][${SECURITY-unset}]"' >> "$W/preamble.sh"
-  vars="TART=/tmp/evil TART_HOME=/tmp/x IOS_SLOTS=1 IOS_GOLDEN=evil IOS_MEM_MB=99999 IOS_CPUS=99 IOS_RUNNER_DIR=/tmp IOS_BOOT_TIMEOUT=1 IOS_STOP_TIMEOUT=1 IOS_LABELS=evil IOS_LAN_PROBES=x:1 IOS_KEYCHAIN=/tmp/k IOS_KEYCHAIN_PASS=/tmp/p SECURITY=/tmp/s"
+  echo 'echo "[${TART-unset}][${TART_HOME-unset}][${IOS_SLOTS-unset}][${IOS_GOLDEN-unset}][${IOS_MEM_MB-unset}][${IOS_CPUS-unset}][${IOS_RUNNER_DIR-unset}][${IOS_BOOT_TIMEOUT-unset}][${IOS_STOP_TIMEOUT-unset}][${IOS_LABELS-unset}][${IOS_LAN_PROBES-unset}][${IOS_KEYCHAIN-unset}][${IOS_KEYCHAIN_PASS-unset}][${SECURITY-unset}][${PREFLIGHT_NET_WAIT-unset}][${PREFLIGHT_NET_PAUSE-unset}]"' >> "$W/preamble.sh"
+  vars="TART=/tmp/evil TART_HOME=/tmp/x IOS_SLOTS=1 IOS_GOLDEN=evil IOS_MEM_MB=99999 IOS_CPUS=99 IOS_RUNNER_DIR=/tmp IOS_BOOT_TIMEOUT=1 IOS_STOP_TIMEOUT=1 IOS_LABELS=evil IOS_LAN_PROBES=x:1 IOS_KEYCHAIN=/tmp/k IOS_KEYCHAIN_PASS=/tmp/p SECURITY=/tmp/s PREFLIGHT_NET_WAIT=1 PREFLIGHT_NET_PAUSE=0"
   # shellcheck disable=SC2086
   run env $vars bash "$W/preamble.sh"
-  [ "$output" = "[unset][unset][unset][unset][unset][unset][unset][unset][unset][unset][unset][unset][unset][unset]" ]
+  [ "$output" = "[unset][unset][unset][unset][unset][unset][unset][unset][unset][unset][unset][unset][unset][unset][unset][unset]" ]
 }

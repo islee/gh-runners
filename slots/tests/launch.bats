@@ -116,6 +116,7 @@ launch() { printf '%s\n' "$JIT_BLOB" | bash "$SLOTS_DIR/launch.sh" "$@"; }
     FAKE_PROBE_RC=$rc run launch light 1
     [ "$status" -eq 3 ]
     refute grep -q 'docker run' "$LIMA_LOG"
+    grep -q 'dev/tcp/192.0.2.1/22' "$LIMA_LOG"
   done
 }
 
@@ -132,6 +133,99 @@ launch() { printf '%s\n' "$JIT_BLOB" | bash "$SLOTS_DIR/launch.sh" "$@"; }
   sed -i.bak 's#^LAN_PROBE=.*#LAN_PROBE=1.2.3.4;reboot:22#' "$W/slots.env"
   run launch light 1
   [ "$status" -eq 3 ]
+  refute grep -q 'docker run' "$LIMA_LOG"
+}
+
+# ── preflight control: the guest must first prove it has a network ────────────────
+
+@test "control: a guest that never reaches the public host is refused (3), no container, its own log line, no LAN probe" {
+  PREFLIGHT_NET_WAIT=1 PREFLIGHT_NET_PAUSE=1 FAKE_CONTROL_RC=1 run launch light 1
+  [ "$status" -eq 3 ]
+  refute grep -q 'docker run' "$LIMA_LOG"
+  [[ "$output" == *"control github.com:443 not reached"* ]]
+  [[ "$output" == *"no usable network"* ]]
+  [[ "$output" != *"CAN reach"* ]]
+  grep -q 'dev/tcp/github.com/443' "$LIMA_LOG"
+  refute grep -q 'dev/tcp/192.0.2.1/22' "$LIMA_LOG"
+}
+
+@test "control: only result 0 passes it (1 blocked, 124 dropped, 2/126/127/255 uninterpretable all refuse)" {
+  for rc in 1 2 124 126 127 255; do
+    : > "$LIMA_LOG"
+    PREFLIGHT_NET_WAIT=0 PREFLIGHT_NET_PAUSE=1 FAKE_CONTROL_RC=$rc run launch light 1
+    [ "$status" -eq 3 ]
+    refute grep -q 'docker run' "$LIMA_LOG"
+    refute grep -q 'dev/tcp/192.0.2.1/22' "$LIMA_LOG"
+  done
+}
+
+@test "control: retried while the guest network comes up; a late success starts the job" {
+  rm -f "$VMSTATE/.control"
+  PREFLIGHT_NET_WAIT=10 PREFLIGHT_NET_PAUSE=1 FAKE_CONTROL_FAILS=2 run launch light 1
+  [ "$status" -eq 0 ]
+  [ "$(grep -c 'dev/tcp/github.com/443' "$LIMA_LOG")" -eq 3 ]
+  grep -q 'dev/tcp/192.0.2.1/22' "$LIMA_LOG"
+  grep -q 'docker run' "$LIMA_LOG"
+}
+
+@test "control: with a working network the LAN verdict is unchanged (reachable -> 3 with the CAN reach line, blocked -> 0)" {
+  FAKE_PROBE_RC=0 run launch light 1
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"guest CAN reach 192.0.2.1:22"* ]]
+  [[ "$output" != *"no usable network"* ]]
+  refute grep -q 'docker run' "$LIMA_LOG"
+  FAKE_PROBE_RC=1 run launch light 1
+  [ "$status" -eq 0 ]
+}
+
+@test "control: runs in the same VM as the LAN probe, once, before it" {
+  run launch light 1
+  [ "$status" -eq 0 ]
+  c=$(grep -n -F 'dev/tcp/github.com/443' "$LIMA_LOG" | head -1 | cut -d: -f1)
+  l=$(grep -n -F 'dev/tcp/192.0.2.1/22' "$LIMA_LOG" | head -1 | cut -d: -f1)
+  [ -n "$c" ] && [ -n "$l" ] && [ "$c" -lt "$l" ]
+  [ "$(grep -c 'dev/tcp/github.com/443' "$LIMA_LOG")" -eq 1 ]
+  grep -q '^shell ghr-pool -- /usr/bin/timeout 5 bash -c exec 3<>/dev/tcp/github.com/443$' "$LIMA_LOG"
+  grep -q '^shell ghr-pool -- /usr/bin/timeout 5 bash -c exec 3<>/dev/tcp/192.0.2.1/22$' "$LIMA_LOG"
+}
+
+@test "control: PREFLIGHT_NET_WAIT / PREFLIGHT_NET_PAUSE that are not whole numbers are a refusal (3), not an arithmetic error" {
+  for bad in "abc" "-1" "1.5" "1;id" '$(id)' " " "08" "010"; do
+    : > "$LIMA_LOG"
+    PREFLIGHT_NET_WAIT="$bad" run launch light 1
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"must be whole seconds"* ]]
+    [[ "$output" != *"syntax error"* ]]
+    PREFLIGHT_NET_PAUSE="$bad" run launch light 1
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"must be whole seconds"* ]]
+    refute grep -q -e 'dev/tcp' -e 'docker run' "$LIMA_LOG"
+  done
+}
+
+@test "control: a signal during the wait ends it before the next attempt; no job starts (143)" {
+  PREFLIGHT_NET_WAIT=30 PREFLIGHT_NET_PAUSE=1 FAKE_CONTROL_RC=1 bash "$SLOTS_DIR/launch.sh" light 1 <<< "$JIT_BLOB" > "$W/sig.out" 2>&1 3>&- &
+  pid=$!
+  for _ in $(seq 1 100); do grep -q 'dev/tcp/github.com/443' "$LIMA_LOG" && break; sleep 0.1; done
+  kill -TERM "$pid"
+  rc=0
+  wait "$pid" || rc=$?
+  [ "$rc" -eq 143 ]
+  refute grep -q 'docker run' "$LIMA_LOG"
+  [ "$(grep -c 'dev/tcp/github.com/443' "$LIMA_LOG")" -le 2 ]
+  grep -q 'signalled while waiting' "$W/sig.out"
+}
+
+@test "control: a signal during an attempt that then succeeds still starts no job (143)" {
+  rm -f "$VMSTATE/.control"
+  PREFLIGHT_NET_WAIT=30 PREFLIGHT_NET_PAUSE=1 FAKE_CONTROL_FAILS=1 FAKE_CONTROL_SLEEP=2 bash "$SLOTS_DIR/launch.sh" light 1 <<< "$JIT_BLOB" > "$W/sig2.out" 2>&1 3>&- &
+  pid=$!
+  for _ in $(seq 1 100); do [ "$(grep -c 'dev/tcp/github.com/443' "$LIMA_LOG")" -ge 2 ] && break; sleep 0.1; done
+  kill -TERM "$pid"
+  rc=0
+  wait "$pid" || rc=$?
+  [ "$rc" -eq 143 ]
+  [ "$(grep -c 'dev/tcp/github.com/443' "$LIMA_LOG")" -eq 2 ]
   refute grep -q 'docker run' "$LIMA_LOG"
 }
 
@@ -201,6 +295,14 @@ installed_copy() {
     run bash -c "printf '%s\n' '$JIT_BLOB' | '$W/inst/launch' light 1"
   [ "$status" -ne 0 ]
   [ ! -e "$W/RAN-marker-limactl" ] && [ ! -e "$W/RAN-marker-id" ] && [ ! -e "$W/RAN-marker-dscl" ]
+}
+
+@test "installed copy drops PREFLIGHT_NET_WAIT / PREFLIGHT_NET_PAUSE from the environment" {
+  sed 's/^GHR_INSTALLED=0/GHR_INSTALLED=1/' "$SLOTS_DIR/launch.sh" > "$W/installed-launch"
+  sed -n '1,/^set -uo pipefail/p' "$W/installed-launch" | sed '$d' > "$W/preamble.sh"
+  echo 'echo "[${PREFLIGHT_NET_WAIT-unset}][${PREFLIGHT_NET_PAUSE-unset}]"' >> "$W/preamble.sh"
+  run env PREFLIGHT_NET_WAIT=1 PREFLIGHT_NET_PAUSE=0 bash "$W/preamble.sh"
+  [ "$output" = "[unset][unset]" ]
 }
 
 @test "installed copy reads config only from the fixed root-owned path (GHR_CONFIG override is dropped)" {
