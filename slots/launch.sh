@@ -25,7 +25,7 @@
 # rules, so the in-guest preflight is the enforcement check (images/ios/README.md has the anchor).
 #
 # Exit codes: 0/N = runner's own exit code, 2 = bad args/stdin/config, 3 = preflight refused
-# (guest can reach the LAN), 124 = job timeout hit.
+# (guest can reach the LAN, or could not first prove a working network), 124 = job timeout hit.
 #
 # Dependencies: lib/gh-app.sh (config), pool.sh (ensure), limactl (light, supabase), tart (ios).
 
@@ -44,7 +44,8 @@ if [ "$GHR_INSTALLED" = 1 ]; then
     ORG RUNNER_GROUP_ID LIGHT_SLOTS LIGHT_LABELS LIGHT_IMAGE ALLOWED_LABELS LAN_PROBE \
     SUPABASE_SLOTS SUPABASE_LABELS SUPA_MEM SUPA_CPUS \
     TART TART_HOME TART_NO_AUTO_PRUNE IOS_SLOTS IOS_LABELS IOS_MEM_MB IOS_CPUS IOS_GOLDEN IOS_RUNNER_DIR \
-    IOS_BOOT_TIMEOUT IOS_BOOT_POLL IOS_STOP_TIMEOUT IOS_LAN_PROBES IOS_KEYCHAIN IOS_KEYCHAIN_PASS SECURITY
+    IOS_BOOT_TIMEOUT IOS_BOOT_POLL IOS_STOP_TIMEOUT IOS_LAN_PROBES IOS_KEYCHAIN IOS_KEYCHAIN_PASS SECURITY \
+    PREFLIGHT_NET_WAIT PREFLIGHT_NET_PAUSE
 fi
 
 set -uo pipefail
@@ -76,6 +77,11 @@ SUPA_GOLDEN="${SUPA_GOLDEN:-ghr-supa-golden}"
 SUPA_DESTROY_TIMEOUT="${SUPA_DESTROY_TIMEOUT:-120}"
 # 6 h = GitHub's maximum job time; anything longer is a wedge.
 JOB_TIMEOUT_SECS="${JOB_TIMEOUT_SECS:-21600}"
+# Preflight control (see launch_preflight): no new attempt starts later than PREFLIGHT_NET_WAIT s after
+# the first, PREFLIGHT_NET_PAUSE s apart. 20 s keeps a refused slot inside the 2 x 60 s heartbeats that
+# publish the pool as down. Overridable in the repo copy only (tests); the installed copy unsets both.
+PREFLIGHT_NET_WAIT="${PREFLIGHT_NET_WAIT:-20}"
+PREFLIGHT_NET_PAUSE="${PREFLIGHT_NET_PAUSE:-2}"
 
 # Resolve a sibling script whether run from the repo (foo.sh) or installed (foo).
 sibling() { if [ -x "$HERE/$1" ]; then echo "$HERE/$1"; else echo "$HERE/$1.sh"; fi; }
@@ -165,17 +171,39 @@ ghr_valid_probe_list() {
 }
 
 # launch_preflight [INSTANCE [TRANSPORT]] — exit 0 iff the guest (default: the pool VM, transport
-# lima) CANNOT reach ANY probe target. Targets: LAN_PROBE (lima) / every entry of IOS_LAN_PROBES (tart).
+# lima) first REACHES a public host (the control) and then CANNOT reach ANY probe target. Targets:
+# LAN_PROBE (lima) / every entry of IOS_LAN_PROBES (tart).
+# WHY a control: a guest with no working network fails every connect, which reads as "the LAN is
+# blocked" and would pass without proving anything. The control is github.com:443 (every job needs it),
+# dialled through the same probe as the LAN targets, so it also proves the probe can report a success.
+# Only result 0 passes it; a just-booted guest may answer before its network is up, so it is retried (see
+# PREFLIGHT_NET_WAIT/_PAUSE). A guest that never reaches it is refused with its own log line, 3.
 # WHY a separate ios list: LAN_PROBE is the HOST's own LAN address, which a Tart NAT guest cannot reach
 # even with no filtering at all, so it would prove nothing there. Pick targets that ARE reachable when
 # unfiltered (a LAN device, the vmnet gateway's sshd).
 # WHY from inside the guest: the pf rule blocks the VM's egress; checking from the host would
 # prove nothing. Fails closed: no/invalid targets or an unusable guest shell is a refusal.
+# Returns 3 = refused, 143 = a signal arrived while waiting for the control.
 launch_preflight() {
-  local inst=${1:-$POOL_INSTANCE} tr=${2:-lima} targets probe rc
+  local inst=${1:-$POOL_INSTANCE} tr=${2:-lima} targets probe rc t0 control=github.com:443
   case $tr in tart) targets=${IOS_LAN_PROBES:-} ;; *) targets=${LAN_PROBE:-} ;; esac
   ghr_valid_probe_list "$targets" || { ghr_log "preflight: probe target(s) unset/invalid, refusing"; return 3; }
+  [[ "${PREFLIGHT_NET_WAIT:-}" =~ ^[0-9]{1,4}$ ]] && [[ "${PREFLIGHT_NET_PAUSE:-}" =~ ^[0-9]{1,4}$ ]] \
+    || { ghr_log "preflight: PREFLIGHT_NET_WAIT/PREFLIGHT_NET_PAUSE must be whole seconds, refusing"; return 3; }
   "preflight_ready_$tr" "$inst" || { ghr_log "preflight: guest shell unusable, refusing"; return 3; }
+  t0=$SECONDS
+  while :; do
+    [ "${SIGNALLED:-0}" -eq 0 ] || { ghr_log "preflight: signalled while waiting for the control $control"; return 143; }
+    rc=0
+    "preflight_probe_$tr" "$inst" "${control%:*}" "${control##*:}" || rc=$?
+    [ "$rc" -ne 0 ] || break
+    # CRITICAL: the next attempt must start within the wait; the attempts themselves take time too.
+    if [ "$((SECONDS - t0 + PREFLIGHT_NET_PAUSE))" -gt "$PREFLIGHT_NET_WAIT" ]; then
+      ghr_log "preflight: control $control not reached from the guest (last result $rc): the guest has no usable network, refusing"
+      return 3
+    fi
+    sleep "$PREFLIGHT_NET_PAUSE"
+  done
   for probe in ${targets//,/ }; do
     rc=0
     "preflight_probe_$tr" "$inst" "${probe%:*}" "${probe##*:}" || rc=$?
@@ -546,7 +574,7 @@ main() {
     exit $?
   fi
   "$(sibling pool)" ensure || exit 1
-  launch_preflight || exit 3
+  launch_preflight || exit $?
   launch_run "$cname" "$jit"
   exit $?
 }

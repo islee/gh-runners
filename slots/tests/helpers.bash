@@ -116,7 +116,9 @@ refute() { if "$@"; then return 1; fi; }
 # lima_setup — limactl shim shared by the launch suites. Records every call in $LIMA_LOG; every
 # call that is not a runner start has its stdin captured in $LIMA_OTHER_STDIN so tests can prove no
 # limactl call swallowed the caller's stdin. Knobs (env): FAKE_POOL_STATUS (light pool VM),
-# FAKE_GOLDEN_STATUS (default Stopped), FAKE_VM_STATUS (per-job VM, default absent), FAKE_PROBE_RC,
+# FAKE_GOLDEN_STATUS (default Stopped), FAKE_VM_STATUS (per-job VM, default absent), FAKE_PROBE_RC (the LAN
+# probes only; the preflight control, a connect to github.com:443, answers FAKE_CONTROL_RC, default 0, and fails
+# FAKE_CONTROL_FAIL_RC (default 1) for its first FAKE_CONTROL_FAILS calls),
 # FAKE_RUN_RC, FAKE_RUN_SLEEP, FAKE_CLONE_RC, FAKE_CLONE_SLEEP, FAKE_START_RC, FAKE_STOP_RC/_SLEEP,
 # FAKE_DELETE_RC, FAKE_DELETE_PERSIST (delete "succeeds" but the VM stays listed), FAKE_ALL_VMS (names
 # returned by `list --format {{.Name}}`). Every call also appends its environment to $LIMA_ENV.
@@ -153,6 +155,11 @@ case "$*" in
   "delete -f ghr-supa-"*)
     if [ "${FAKE_DELETE_RC:-0}" -eq 0 ] && [ -z "${FAKE_DELETE_PERSIST:-}" ]; then rm -f "$VMSTATE/$vm"; : > "$VMSTATE/$vm.gone"; fi
     exit "${FAKE_DELETE_RC:-0}" ;;
+  *dev/tcp/github.com/443*)
+    # the preflight CONTROL (a public host); FAKE_PROBE_RC acts on the LAN probes only
+    n=$(cat "$VMSTATE/.control" 2> /dev/null || echo 0); echo $((n + 1)) > "$VMSTATE/.control"
+    [ "$n" -ge "${FAKE_CONTROL_FAILS:-0}" ] || exit "${FAKE_CONTROL_FAIL_RC:-1}"
+    exit "${FAKE_CONTROL_RC:-0}" ;;
   *dev/tcp*) exit "${FAKE_PROBE_RC:-1}" ;;
   *"docker run"* | *"sudo -u runner"*) cat > "$LIMA_STDIN"; sleep "${FAKE_RUN_SLEEP:-0}"; exit "${FAKE_RUN_RC:-0}" ;;
   *) exit 0 ;;
@@ -282,7 +289,8 @@ SHIM
 # --format json` prints the expected array shape (Source/Name/State/Running/Disk/Size) incl. an OCI entry.
 # Knobs (env): FAKE_TART_LIST_RC/_JSON (override), FAKE_CLONE_RC/_SLEEP, FAKE_SET_RC, FAKE_RUN_DIES
 # (`tart run` exits 1 at once), FAKE_AGENT_FAILS=N (first N `exec ... true` fail), FAKE_AGENT_NEVER,
-# FAKE_PROBE_RC (nc, default 1 = blocked), FAKE_RUN_RC/_SLEEP (the runner), FAKE_STOP_RC/_SLEEP,
+# FAKE_PROBE_RC (nc against the LAN targets, default 1 = blocked; the preflight control, a connect to github.com:443, answers
+# FAKE_CONTROL_RC, default 0, FAKE_CONTROL_FAILS=N / FAKE_CONTROL_FAIL_RC / FAKE_CONTROL_EXEC_RC), FAKE_RUN_RC/_SLEEP (the runner), FAKE_STOP_RC/_SLEEP,
 # FAKE_DELETE_RC, FAKE_DELETE_PERSIST, FAKE_PROVISION_OUT/_RC (build suite), FAKE_RENAME_RC/_FAIL_TO (the first rename TO that name fails),
 # FAKE_ALL_VMS (extra "name state" lines created at setup).
 tart_setup() {
@@ -344,6 +352,13 @@ case "$cmd" in
         echo $((n + 1)) > "$TARTSTATE/.agent.$vm"
         [ "$n" -ge "${FAKE_AGENT_FAILS:-0}" ] || exit 1
         exit 0 ;;
+      *"/usr/bin/nc "*" _ github.com 443")
+        # the preflight CONTROL (a public host): FAKE_CONTROL_RC (default 0), failing FAKE_CONTROL_FAIL_RC
+        # (default 1) for its first FAKE_CONTROL_FAILS calls; FAKE_CONTROL_EXEC_RC fails `tart exec` itself
+        [ -z "${FAKE_CONTROL_EXEC_RC:-}" ] || exit "$FAKE_CONTROL_EXEC_RC"
+        n=$(cat "$TARTSTATE/.control" 2> /dev/null || echo 0); echo $((n + 1)) > "$TARTSTATE/.control"
+        [ "$n" -ge "${FAKE_CONTROL_FAILS:-0}" ] || { echo "GHR_NC_RC=${FAKE_CONTROL_FAIL_RC:-1}"; exit 0; }
+        echo "GHR_NC_RC=${FAKE_CONTROL_RC:-0}"; exit 0 ;;
       *"/usr/bin/nc "*)
         # the probe prints the guest nc's exit code; FAKE_PROBE_EXEC_RC fails `tart exec` itself
         [ -z "${FAKE_PROBE_EXEC_RC:-}" ] || exit "$FAKE_PROBE_EXEC_RC"
